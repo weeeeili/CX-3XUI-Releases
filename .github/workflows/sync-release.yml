@@ -1,0 +1,43 @@
+name: Sync release assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to sync from CX-3XUI
+        required: true
+        default: v3.11.22-xrpanel
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download assets from source repo release
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p assets
+          for f in \
+            x-ui-linux-386.tar.gz x-ui-linux-amd64.tar.gz x-ui-linux-arm64.tar.gz \
+            x-ui-linux-armv5.tar.gz x-ui-linux-armv6.tar.gz x-ui-linux-armv7.tar.gz \
+            x-ui-linux-s390x.tar.gz x-ui-windows-amd64.zip; do
+            curl -fL --retry 3 -o "assets/$f" \
+              "https://github.com/weeeeili/CX-3XUI/releases/download/$TAG/$f"
+            curl -fL --retry 3 -o "assets/$f.sha256" \
+              "https://github.com/weeeeili/CX-3XUI/releases/download/$TAG/$f.sha256"
+          done
+          ls -l assets
+          cd assets && sha256sum -c *.sha256
+      - name: Create release with assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$TAG" assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" \
+            --notes "XRPanel $TAG 安装包。更新日志见仓库根目录 XRPanel-CHANGELOG.md。" \
+            --latest
