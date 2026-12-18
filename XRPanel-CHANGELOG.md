@@ -4,8 +4,12 @@
 
 - 面板内检查更新、版本列表、更新脚本下载地址全部改指公开安装包仓库。
 - `install.sh`、`update.sh`、`x-ui.sh` 默认仓库名改为 `CX-3XUI-Releases`；资产命名与 `.sha256` 校验和 sidecar 不变。
-- 安装包内容与 v3.11.21 一致（空面板，无任何个人数据）；功能无其它改动。
+- 安装包仍为空面板，无任何个人数据。
 - 旧版本的一键安装命令在源码仓库转私有后失效，请改用新命令（见 README）。
+- **流量校准（官方已用）**：每台服务器设置里可填「官方已用校准（GB）」——面板已用和商家后台对不上时，把商家显示的本周期已用填进去，保存后监控已用立刻变成该数值，之后面板继续统计新增流量；下个周期重置后校准自动失效、从 0 重新累计。清空保存即取消校准，改填新数值即重新校准。流量百分比与超额报警都按校准后的数值算，监控卡片/详情会标注「已按官方校准」。
+- **流量重置日可手动指定**：重置日默认跟随到期日；商家重置日和到期日不一致时，在设置里手动填重置日即可（填了以手动为准，清空恢复跟随到期日）。存量服务器行为不变。
+- **新增服务器默认 1TB 额度、双向都算**：新加的服务器月流量额度默认 1024 GB、统计方向默认双向都算（上传+下载），可在设置里改；面板本机默认仍为不限量。存量服务器的额度和方向不自动改。
+- **不限量服务器蓝色流量条**：额度填 0（不限量）时，监控卡片和详情显示蓝色满格流量条并标注「不限量」，与有额度的绿色百分比条明显区别；已用数字照常显示，不限量不触发流量档位报警。
 
 ## v3.11.21-xrpanel 更新日志（2026-12-18）
 
@@ -50,7 +54,7 @@
 2. 在面板设置备份加密口令（自己保管，忘了加密备份无法恢复）。
 ## 全新安装 Xray 启动失败修复：启动时设置 XRAY_LOCATION_ASSET（2026-11-29，本地完成，待用户重装+真机验证）
 
-问题：容器测试发现，全新安装后面板第一次启动时 Xray 起不来（exit 23，`failed to open geoip.dat`）。根因是 Xray 启动路径（`internal/xray/process.go` 的 `Start()`，相对路径 `bin/xray-linux-amd64`，工作目录 `/usr/local/x-ui`）从来不设 `XRAY_LOCATION_ASSET`，而默认生成的配置里有条 `geoip:private` 路由规则，Xray 一启动就要读 geoip.dat；`ensureXrayAssetLocation()`（`internal/xray/api.go:718`）只在 `ValidateOutboundConfig` / `AddOutbound` / `buildReloadableRouting` 里被调用，面板启动时还没跑过这些接口。zoro 上能自己好，是因为面板跑起来后有接口调用顺手把变量设上了，Xray 下次重试就起来了。
+问题：容器测试发现，全新安装后面板第一次启动时 Xray 起不来（exit 23，`failed to open geoip.dat`）。根因是 Xray 启动路径（`internal/xray/process.go` 的 `Start()`，相对路径 `bin/xray-linux-amd64`，工作目录 `/usr/local/x-ui`）从来不设 `XRAY_LOCATION_ASSET`，而默认生成的配置里有条 `geoip:private` 路由规则，Xray 一启动就要读 geoip.dat；`ensureXrayAssetLocation()`（`internal/xray/api.go:718`）只在 `ValidateOutboundConfig` / `AddOutbound` / `buildReloadableRouting` 里被调用，面板启动时还没跑过这些接口。中转机 上能自己好，是因为面板跑起来后有接口调用顺手把变量设上了，Xray 下次重试就起来了。
 
 修复（一行调用，不回退；新二进制取代 4fcb947e…，用户只需装一次新的）：`Start()` 里在 `exec.CommandContext` 之前调用 `ensureXrayAssetLocation()`，把 `XRAY_LOCATION_ASSET` 设为 bin 文件夹的绝对路径再启动 Xray。启动路径是每次 Xray 启动（包括重启）的必经点，所以后续 `CheckConfig` 等同进程内的调用也跟着受益，不用再改别处。
 
@@ -76,7 +80,7 @@
 
 验证（本地）：新增 7 个测试（`rule_snat_test.go`）：SNAT 行生成（TCP/UDP 按工具区分）、SNAT 行在持久化脚本里、两次部署幂等（SNAT 行只出现一次）、取消时独占则删 SNAT、共享则保留、最后一个共享规则取消时删除、不同落地/端口不算共享。go test ./internal/xrpanel/ ./internal/sub/ 通过；go test ./internal/web/service/ 除已知无关项 `TestTuicUserRoutingDoesNotDoubleCountTraffic`（沙箱禁 UDP，`sendmsg: operation not permitted`）外通过；5 个出口切换重启、7 个隧道持久化、6 个 DNAT 持久化回归测试全过；go vet、gofmt 干净；前端未动。
 
-真机验证（装完后必须做，沙箱里无法实测转发与重启——无 CAP_NET_ADMIN/CAP_SYS_BOOT，只能验证脚本内容）：① 两条测试规则（20316 iptables、23149 gost）各重新部署一次；② 从外网测 20316/23149 能拿到 SSH banner；③ 重启 zoro，再测仍通、隧道回来、GR 仍经香港；④ 取消一条规则后重启，确认不复活；⑤ BWG 绑定与出口部署，确认 greencloud 不受影响。
+真机验证（装完后必须做，沙箱里无法实测转发与重启——无 CAP_NET_ADMIN/CAP_SYS_BOOT，只能验证脚本内容）：① 两条测试规则（20316 iptables、23149 gost）各重新部署一次；② 从外网测 20316/23149 能拿到 SSH banner；③ 重启 中转机，再测仍通、隧道回来、GR 仍经香港；④ 取消一条规则后重启，确认不复活；⑤ BWG 绑定与出口部署，确认 落地机 不受影响。
 
 已知限制：非 systemd 主机 enable 只打 WARN，SNAT 重启后仍需手动恢复（与 DNAT 持久化相同）。
 
@@ -104,7 +108,7 @@
 
 ## 隧道开机持久化修复：部署即启用 wg-quick@，重启后隧道自动回来（2026-11-29，本地完成，待用户重装+真机重启验证）
 
-问题：2026-11-28 23:59 重启 zoro 后隧道没了（`wg show` 为空、没有 xrpanel0 接口、iptables NAT 为空），HK 节点全断，直到用户在面板点了更新绑定才恢复。根本原因：绑定部署只在当时生效——写 /etc/wireguard/xrpanel<N>.conf、执行 `wg-quick up`、加当时的 iptables/ip rule/route 命令，但从不设置开机自启（没启用 wg-quick@ 服务、sysctl 也没持久化），重启就丢了；面板数据库里的“已部署”还在，但机器上的隧道已经没了。
+问题：2026-11-28 23:59 重启 中转机 后隧道没了（`wg show` 为空、没有 xrpanel0 接口、iptables NAT 为空），HK 节点全断，直到用户在面板点了更新绑定才恢复。根本原因：绑定部署只在当时生效——写 /etc/wireguard/xrpanel<N>.conf、执行 `wg-quick up`、加当时的 iptables/ip rule/route 命令，但从不设置开机自启（没启用 wg-quick@ 服务、sysctl 也没持久化），重启就丢了；面板数据库里的“已部署”还在，但机器上的隧道已经没了。
 
 修复（包含多出口修复、审计修复 A1–A8、出口切换重启修复，不回退；新二进制取代 2b5715e8…，用户只需装一次新的）：
 - 部署时两端都启用 `wg-quick@xrpanel<N>`（按绑定各自的接口名，纯隧道和整机两种模式都一样）：部署脚本在 `wg-quick up` 成功后执行 `systemctl enable wg-quick@<接口>`，成功打印 WG_PERSIST_ENABLED；无 systemd 或无 wg-quick@ 模板单元的主机只打印 WARN，不中断部署（隧道本身已起来，只是不抗重启，日志里能看到）。
@@ -112,25 +116,25 @@
 - 中继端部署时设的 sysctl（`net.ipv4.ip_forward=1`、`net.ipv4.conf.all.src_valid_mark=1`）现在也写进 /etc/sysctl.d/99-xrpanel.conf 并立即应用（幂等，BBR 脚本同款写法）。落地端部署时不设 sysctl，所以没有要持久化的 sysctl；纯隧道模式的落地端除 WG 接口外没有其他运行时状态。
 - 出口 gost 单元（xrpanel-egress-<id>）现在声明 `After=network-online.target wg-quick@xrpanel<N>.service` 与 `Wants=...`，重启后先起隧道再起转发；原有的 Restart=always（5 秒重试）是第二道防线——即使隧道晚到（中继也在重启、握手要等一会儿），转发也会在隧道起来后自己重试成功。
 - 取消部署时两端都 `systemctl disable wg-quick@xrpanel<N>` 并删配置文件，已取消的绑定重启后不会复活。更新绑定（UpdateBindingDeploy）重跑部署，幂等地重新启用持久化。
-- 部署脚本的 enable/disable 都是按绑定接口名写的，greencloud（索引 0，xrpanel0）与第二个绑定（索引 1，xrpanel1）互不干扰；整机模式排他、出口切换重启修复、审计修复均不受影响。
+- 部署脚本的 enable/disable 都是按绑定接口名写的，落地机（索引 0，xrpanel0）与第二个绑定（索引 1，xrpanel1）互不干扰；整机模式排他、出口切换重启修复、审计修复均不受影响。
 
-greencloud 老绑定获得持久化的步骤（装完新版后必须做一次）：在面板“隧道一键中转”页找到 greencloud 的绑定，点一次“更新绑定”。这会重跑两端部署并启用 wg-quick@，不需要手动 SSH。出口的 gost 单元建议也重新部署一次（拿新的 After 排序）；不重新部署也能用——老单元已有 Restart=always，重启后隧道起来 5 秒内转发会自己重试成功。
+落地机 老绑定获得持久化的步骤（装完新版后必须做一次）：在面板“隧道一键中转”页找到 落地机 的绑定，点一次“更新绑定”。这会重跑两端部署并启用 wg-quick@，不需要手动 SSH。出口的 gost 单元建议也重新部署一次（拿新的 After 排序）；不重新部署也能用——老单元已有 Restart=always，重启后隧道起来 5 秒内转发会自己重试成功。
 
 验证（本地）：新增 7 个测试（`persistence_test.go`）：两端部署脚本含按绑定接口名的 enable、enable 在 wg-quick up 之后、sysctl 持久化行、整机 PostUp/PostDown 含 DNAT/MASQUERADE/table 200、取消脚本含 disable 且删配置、出口单元含 wg-quick@ 排序依赖、更新绑定跑两次都启用且状态保持已部署、取消绑定两端都 disable。go test ./internal/xrpanel/ ./internal/sub/ 通过；go test ./internal/web/service/ 除已知无关项 `TestTuicUserRoutingDoesNotDoubleCountTraffic`（沙箱禁 UDP）外通过；go vet、gofmt 干净。前端未动。
 
-真机验证（装完后必须做一次真实重启实测，沙箱里无法实测重启——无 CAP_NET_ADMIN/CAP_SYS_BOOT，只能验证脚本内容）：① 点更新绑定，部署日志里应有 WG_PERSIST_ENABLED；② 重启 zoro，起来后 `wg show xrpanel0` 应有握手、GR 仍经香港出网、出口仍显示已部署；③ 如用户愿意，重启 greencloud，起来后隧道与出口应自动恢复（出口单元 After 隧道）；④ 取消一个测试绑定后重启，确认隧道不复活。
+真机验证（装完后必须做一次真实重启实测，沙箱里无法实测重启——无 CAP_NET_ADMIN/CAP_SYS_BOOT，只能验证脚本内容）：① 点更新绑定，部署日志里应有 WG_PERSIST_ENABLED；② 重启 中转机，起来后 `wg show xrpanel0` 应有握手、GR 仍经香港出网、出口仍显示已部署；③ 如用户愿意，重启 落地机，起来后隧道与出口应自动恢复（出口单元 After 隧道）；④ 取消一个测试绑定后重启，确认隧道不复活。
 
 已知限制：非 systemd 主机（如 Alpine/OpenRC）没有 systemctl，enable 只会打 WARN，隧道重启后仍需手动恢复；单端口规则的 iptables DNAT 规则仍是运行时状态（部署时只加规则、不进任何 PostUp），重启后会丢，下次单独修，不在本次范围；/etc/sysctl.d/99-xrpanel.conf 是全机共用文件，取消绑定时不删除（ip_forward=1 与 src_valid_mark=1 本身无害）。
 
 ## 多出口修复：每个绑定独占隧道网段/接口/IP + 出口按绑定拨号（2026-11-29，本地完成，待用户重装验证）
 
-问题：用户新增第二个出口服务器后发现所有出口行都显示端口 1080、账号 egress，问会不会冲突。端口/账号相同本身不冲突（不同机器、密码各随机、出站标签按服务器区分），但查代码发现隧道层全是写死常量：所有绑定共用接口名 xrpanel0 和隧道地址 10.99.0.1/10.99.0.2，部署脚本 `cat > /etc/wireguard/xrpanel0.conf` 覆盖写配置，出口拨号地址 `egressDialAddress()` 对所有出口都返回 10.99.0.2。部署第二个绑定会把 greencloud 的对端配置顶掉；新出口的 Xray 出站会拨到 greencloud 的 gost 上、用新服务器的密码被拒绝。
+问题：用户新增第二个出口服务器后发现所有出口行都显示端口 1080、账号 egress，问会不会冲突。端口/账号相同本身不冲突（不同机器、密码各随机、出站标签按服务器区分），但查代码发现隧道层全是写死常量：所有绑定共用接口名 xrpanel0 和隧道地址 10.99.0.1/10.99.0.2，部署脚本 `cat > /etc/wireguard/xrpanel0.conf` 覆盖写配置，出口拨号地址 `egressDialAddress()` 对所有出口都返回 10.99.0.2。部署第二个绑定会把 落地机 的对端配置顶掉；新出口的 Xray 出站会拨到 落地机 的 gost 上、用新服务器的密码被拒绝。
 
 修复（包含出口切换重启修复，不回退；新二进制取代 5c7a410d…，用户只需装一次新的）：
 - 每个绑定分配独立的隧道身份：索引 i → 网段 10.99.0.(4i)/30、接口 xrpanel<i>、中继 10.99.0.(4i+1)、落地 10.99.0.(4i+2)（新文件 `internal/xrpanel/tunnel.go`，`TunnelParamsForIndex`；10.99.0.0/24 共 64 个槽位，索引 0–63）。绑定表新增 `tunnel_index` 列（nil=未赋值），`tunnel_subnet` 改为派生出的 /30（老行存的 /24 在补齐时改写），API 返回新增 `tunnelIndex/tunnelInterface/tunnelRelayIp/tunnelLandingIp`，中转页表格加只读“隧道”列。
-- 历史绑定补齐：未赋值的老绑定按 ID 顺序取最小空闲索引并落库（greencloud 的绑定最早，得 0），因此 greencloud 的线上隧道（xrpanel0、10.99.0.1/10.99.0.2）原样保留，不重新部署也能继续工作。新绑定在同一个事务里分配最小空闲索引；删除后索引可复用（删除要求先取消部署，取消会清掉双端配置与密钥，部署又是双端覆盖写，所以复用的索引是干净的）。
+- 历史绑定补齐：未赋值的老绑定按 ID 顺序取最小空闲索引并落库（落地机 的绑定最早，得 0），因此 落地机 的线上隧道（xrpanel0、10.99.0.1/10.99.0.2）原样保留，不重新部署也能继续工作。新绑定在同一个事务里分配最小空闲索引；删除后索引可复用（删除要求先取消部署，取消会清掉双端配置与密钥，部署又是双端覆盖写，所以复用的索引是干净的）。
 - 出口拨号/探测/注入全部按绑定走：`egressDeployScript`/`egressProbeScript` 接 dialIP 参数；`DeployEgress`/`TestEgress` 先找该服务器的已部署绑定、取其落地 IP 再部署/探测（无绑定则明确报错）；`InjectInboundEgress` 按服务器查绑定取拨号地址（无绑定时 fail-soft 回落到 10.99.0.2 并记警告，单绑定老布局行为不变）。
-- WireGuard 监听端口：新建绑定默认 51820+索引（greencloud 仍是 51820）；部署时检查同中继上已有已部署绑定是否占了同一 WG 端口，占了就用中文报错拒绝（不静默顶掉）。沙箱里没法实测内核是否允许多接口同端口（`ip link add` 报 Operation not permitted，无 CAP_NET_ADMIN），所以按保守做法——每绑定不同端口，拒绝同端口部署。
+- WireGuard 监听端口：新建绑定默认 51820+索引（落地机 仍是 51820）；部署时检查同中继上已有已部署绑定是否占了同一 WG 端口，占了就用中文报错拒绝（不静默顶掉）。沙箱里没法实测内核是否允许多接口同端口（`ip link add` 报 Operation not permitted，无 CAP_NET_ADMIN），所以按保守做法——每绑定不同端口，拒绝同端口部署。
 - 整机模式排他：同一时间只能部署一个整机模式绑定（DNAT 链 XR-RELAY 是每中继一条共用链，DNAT 到单一落地），部署第二个（或把第二个切到整机模式）时用中文报错拒绝，绝不静默顶掉第一个。纯隧道模式可多绑定同时部署。
 - 部署/取消部署按绑定隔离：脚本用各绑定的接口名、配置文件路径、隧道 IP；隧道模式部署不再碰共用 XR-RELAY 链（只有整机模式部署、或整机→纯隧道切换时才清链，切换由 SetBindingMode 传 removeChain）；取消隧道绑定不碰链、不碰 fwmark、不碰 OUTPUT restore-mark；落地机清理不再 `ip route flush table 200`（会清掉同机上另一个绑定的路由），改为按绑定定向删路由，fwmark/OUTPUT restore-mark 只在整机模式动。隧道模式的验证标记也按绑定限定（DNAT 是否还指到本绑定的落地 IP、table 200 是否还有本绑定落地 IP 的规则），另一个绑定的规则不再导致部署失败。
 - 整机+隧道同中继混用：部署时 DNAT 跳过列表包含同中继上其他已部署绑定的 WG 端口（否则整机链会把新隧道的握手包 DNAT 走）；新隧道绑定部署成功后，若同中继上有已部署整机绑定，会调度一次整机绑定刷新（debounced，复用现有机制），让其线上链补上新端口。
@@ -140,7 +144,7 @@ greencloud 老绑定获得持久化的步骤（装完新版后必须做一次）
 
 验证（本地）：go test ./internal/xrpanel/ ./internal/sub/ 通过；go test ./internal/web/service/ 1278 通过、1 失败是已知无关项 `TestTuicUserRoutingDoesNotDoubleCountTraffic`（沙箱禁 UDP，`sendmsg: operation not permitted`，与本次改动无关）；出口切换重启的 5 个回归测试全过；go vet 三个包通过；gofmt 干净；前端 tsc/lint/build 通过，vitest unit+components 2180/2180 全过（229 文件）。新增 12 个测试（`tunnel_test.go`）：索引推导、老绑定按 ID 补齐 0/1 且落库、新建分配与 WG 端口默认、删后复用最小空闲、双出口注入各拨各的地址、脚本隔离（xrpanel1/10.99.0.5/10.99.0.6、不含 10.99.0.1/10.99.0.2/xrpanel0）、整机第二绑定被拒、WG 端口冲突被拒、隧道取消不碰共用链、远程端口检查忽略隧道绑定、规则监听端口保留与释放、出口部署/探测脚本绑自己的隧道地址、切整机模式被拒且模式不变。
 
-装完后真机验证：① 部署第二个出口（新服务器），确认部署成功、测试连接返回延迟；② GR 仍经香港出网（greencloud 隧道不受影响）；③ 新建/改一个入站选新出口，确认经新服务器出网；④ 第二个绑定部署期间 greencloud 隧道不断（GR 不掉线）；⑤ 尝试部署第二个整机模式绑定，确认被中文错误拒绝且第一个绑定不受影响。
+装完后真机验证：① 部署第二个出口（新服务器），确认部署成功、测试连接返回延迟；② GR 仍经香港出网（落地机 隧道不受影响）；③ 新建/改一个入站选新出口，确认经新服务器出网；④ 第二个绑定部署期间 落地机 隧道不断（GR 不掉线）；⑤ 尝试部署第二个整机模式绑定，确认被中文错误拒绝且第一个绑定不受影响。
 
 二进制：82,103,224 字节，md5 `2b5715e8e7a57745bc907a6606d2bfcc`，v3.11.0。旧版 5c7a410d… 作废，不要让人装。
 
@@ -180,13 +184,13 @@ greencloud 老绑定获得持久化的步骤（装完新版后必须做一次）
 
 ## 出口切换不触发 Xray 重启的修复（2026-11-29，本地完成，待用户重装验证）
 
-问题：改入站出口（或新建带出口的入站）后，面板走热更新路径只换入站本身，不重启 Xray，出口的 socks outbound + 路由规则进不了配置，入站继续直出。GR 设了 greencloud 出口仍走美国就是这个原因，重启 Xray 后恢复香港。
+问题：改入站出口（或新建带出口的入站）后，面板走热更新路径只换入站本身，不重启 Xray，出口的 socks outbound + 路由规则进不了配置，入站继续直出。GR 设了 落地机 出口仍走美国就是这个原因，重启 Xray 后恢复香港。
 修复：UpdateInbound 在出口字段变化（设置/更换/清掉）时强制 needRestart=true；addInbound 在新建带出口的入站时强制 needRestart=true；之后 30 秒内的定时任务重启 Xray 重新生成配置。新增 5 个回归测试（改出口/清出口/新建带出口强制重启，无出口变化不强制）。
 新版本：82,058,232 字节，md5 5c7a410dc548d5087547d90693e5e02a，v3.11.0。旧版本 09183167… 作废。
 
 ## Xray 集中式：出口（egress）+ 迁移 + 纯隧道模式（2026-11-29，本地完成，待用户重装验证）
 
-用户 2026-11-29 01:22 确认：把 XRPanel 改成 Xray 集中式——所有入站跑在面板本机（zoro）的 Xray 上，greencloud 不再跑 Xray，只当出口；解决远程节点流量/在线/IP 全看不见、月限管不住、改客户端关联不触发远程重部署、MASQUERADE 让落地 Xray 看到的全是 10.99.0.1 这四个问题。
+用户 2026-11-29 01:22 确认：把 XRPanel 改成 Xray 集中式——所有入站跑在面板本机（中转机）的 Xray 上，落地机 不再跑 Xray，只当出口；解决远程节点流量/在线/IP 全看不见、月限管不住、改客户端关联不触发远程重部署、MASQUERADE 让落地 Xray 看到的全是 10.99.0.1 这四个问题。
 
 ### 1. 出口（egress）模型
 
@@ -197,12 +201,12 @@ greencloud 老绑定获得持久化的步骤（装完新版后必须做一次）
 ### 2. 入站“出口”选择
 
 - 入站行新增 `xr_egress_server_id`（0=直出，>0=出口服务器 id，落库；与 `xrTargetServerId` 不同，后者是不落库的请求字段）。编辑入站时后端 UpdateInbound 逐字段拷贝里加了这一项。
-- zoro 的 Xray 配置里，按入站 tag 加一个 socks outbound（tag `xr-egress-<serverId>`，一个出口服务器一个 outbound，多入站共用）+ 一条路由规则（入站 tag → 该 outbound），复用 `socks5_egress.go` 的 InjectSocks5Egress 模式，幂等（按 `xr-egress-` 前缀去重）。规则插在每客户端 SOCKS5 规则（`xr-socks5-*`）之后、模板规则之前，所以每客户端出口永远优先于每入站出口。保存入站/改出口/部署出口/迁移后都重载本机 Xray。
+- 中转机 的 Xray 配置里，按入站 tag 加一个 socks outbound（tag `xr-egress-<serverId>`，一个出口服务器一个 outbound，多入站共用）+ 一条路由规则（入站 tag → 该 outbound），复用 `socks5_egress.go` 的 InjectSocks5Egress 模式，幂等（按 `xr-egress-` 前缀去重）。规则插在每客户端 SOCKS5 规则（`xr-socks5-*`）之后、模板规则之前，所以每客户端出口永远优先于每入站出口。保存入站/改出口/部署出口/迁移后都重载本机 Xray。
 - 注入是 fail-soft：出口未部署、入站被禁用、入站没 tag、协议是 MTProto/AmneziaWG/TUIC（不跑在本机 Xray 里）时跳过并记日志，不破坏配置生成。
 
 ### 3. 迁移（面板里分步做，每步可验证、可回滚）
 
-- 迁移（POST /migrations/migrate-inbound/:inboundId，body {egressServerId}）：先决条件全在改任何东西之前检查——入站必须是远程入站、出口存在且已部署、有已部署的绑定连着面板本机与出口服务器、从面板本机探活出口通过；任一不满足都停下来报清楚、不改任何东西。然后原地翻转：同一个 DB 行，ID、端口、协议、UUID、客户端、流量记录全保留，只是 target 改成本机 + 出口选 greencloud；远程行不删，状态改成新增的 `migrated`（当回滚记录），旧的远程单元继续在目标机上跑当回滚；最后重载本机 Xray，重载失败则把 DB 翻转回滚、报错（面板不留在半迁移状态）。订阅不用变（地址本来就是 zoro 的）。
+- 迁移（POST /migrations/migrate-inbound/:inboundId，body {egressServerId}）：先决条件全在改任何东西之前检查——入站必须是远程入站、出口存在且已部署、有已部署的绑定连着面板本机与出口服务器、从面板本机探活出口通过；任一不满足都停下来报清楚、不改任何东西。然后原地翻转：同一个 DB 行，ID、端口、协议、UUID、客户端、流量记录全保留，只是 target 改成本机 + 出口选 落地机；远程行不删，状态改成新增的 `migrated`（当回滚记录），旧的远程单元继续在目标机上跑当回滚；最后重载本机 Xray，重载失败则把 DB 翻转回滚、报错（面板不留在半迁移状态）。订阅不用变（地址本来就是 中转机 的）。
 - 回滚（POST /migrations/rollback-inbound/:inboundId）：旧单元还在就把远程行翻回 deployed、清出口、重载 Xray；旧单元已经没了就从面板 DB 重新部署一次（走 DeployRemoteInbound）；远程行已删（清理过）则无法回滚，报错说明要重新远程部署。
 - 清理旧单元（POST /migrations/cleanup-inbound/:serverId/:inboundId）：只针对 migrated 的入站，删目标机上的旧单元+配置+证书，删跟踪行。这是不可逆点，之后回滚只能重新远程部署。清理前必须先验证迁移后的节点（见验证清单）。
 - 防误操作：DeployRemoteInbound 拒绝重新部署已迁移的入站（报错“先回滚”），否则本机和远程会出现两个活副本、流量分裂。
@@ -249,11 +253,11 @@ greencloud 老绑定获得持久化的步骤（装完新版后必须做一次）
 
 ### 待真机验证（装机后，用户在面板里的操作顺序）
 
-1. 服务器页：在 greencloud 上新建出口并部署，点“测试连接”看到通、延迟多少毫秒；确认 gost 单元在 greencloud 上是 active（systemctl status xrpanel-egress-<id>）。
-2. 先迁 HK-2：入站行操作“迁移到本地”，出口选 greencloud；手机用原来的 HK-2 节点连上，出口 IP 必须是香港（greencloud 的 IP 203.0.113.20），速度正常；面板里 HK-2 的流量开始计数、客户端在线状态可见、IP 记录是真实客户端 IP（不是 10.99.0.1）；限速/月限对 HK-2 生效。
+1. 服务器页：在 落地机 上新建出口并部署，点“测试连接”看到通、延迟多少毫秒；确认 gost 单元在 落地机 上是 active（systemctl status xrpanel-egress-<id>）。
+2. 先迁 HK-2：入站行操作“迁移到本地”，出口选 落地机；手机用原来的 HK-2 节点连上，出口 IP 必须是香港（落地机 的 IP 203.0.113.20），速度正常；面板里 HK-2 的流量开始计数、客户端在线状态可见、IP 记录是真实客户端 IP（不是 10.99.0.1）；限速/月限对 HK-2 生效。
 3. 再迁 HK-1：同上验证一遍。
-4. 中转页：把绑定切成纯隧道（此时两个远程入站都已迁完，守卫应放行）；切完确认：zoro:3500 仍是 zoro 自己的面板、US-1 正常、HK-1/HK-2 正常且出口仍是香港；greencloud 上 `ip rule show` 没有 table 200、zoro 上 `iptables -t nat -S PREROUTING` 没有 XR-RELAY；`wg show xrpanel0` 两端都有握手。
-5. 清理旧单元：两个入站各点一次“清理旧单元”，greencloud 上 `systemctl list-units | grep xrpanel-inbound` 为空、/etc/xrpanel/inbounds/ 下无残留；清理后回滚入口消失（预期）。
+4. 中转页：把绑定切成纯隧道（此时两个远程入站都已迁完，守卫应放行）；切完确认：中转机:3500 仍是 中转机 自己的面板、US-1 正常、HK-1/HK-2 正常且出口仍是香港；落地机 上 `ip rule show` 没有 table 200、中转机 上 `iptables -t nat -S PREROUTING` 没有 XR-RELAY；`wg show xrpanel0` 两端都有握手。
+5. 清理旧单元：两个入站各点一次“清理旧单元”，落地机 上 `systemctl list-units | grep xrpanel-inbound` 为空、/etc/xrpanel/inbounds/ 下无残留；清理后回滚入口消失（预期）。
 6. 回滚演练（可选，先迁 HK-2 后、切纯隧道前做一次）：点“回滚”，HK-2 回到远程、出口清掉、手机仍能连；再重新迁移一次。
 7. 之前待验证的项仍待验证：SOCKS5 A 方案部署后手机原节点出口变落地 IP、取消恢复、新本地入站自动更新绑定、远程入站一次干净部署、订阅刷新/地址统一到域名、BBR 按钮、Xray+sing-box 按钮、删远程入站清理残留单元、无 3X-UI 服务器上的远程节点。
 
@@ -390,7 +394,7 @@ XRPanel 在 3x-ui fork 上的改动记录（与上游 3x-ui 分离记录）。�
 
 ### 仍未验证（不得谎称已验证）
 
-- 新二进制尚未装到 zoro 上；装上后需在真机验证：SOCKS5 选客户部署到落地机（出口 IP 确实是落地机）、测试连接按钮在真机上返回真实延迟、落地机 SOCKS5 没跑时部署明确报错且不部署、删 SOCKS5 时两端状态（中转机单元已清、落地机原有 SOCKS5 不动）、BBR 按钮、Xray+sing-box 安装按钮。
+- 新二进制尚未装到 中转机 上；装上后需在真机验证：SOCKS5 选客户部署到落地机（出口 IP 确实是落地机）、测试连接按钮在真机上返回真实延迟、落地机 SOCKS5 没跑时部署明确报错且不部署、删 SOCKS5 时两端状态（中转机单元已清、落地机原有 SOCKS5 不动）、BBR 按钮、Xray+sing-box 安装按钮。
 
 ## 服务器一键装机：BBR+fq 与 Xray+sing-box（2026-11-28 凌晨，本地完成，未上真机）
 
@@ -404,8 +408,8 @@ XRPanel 在 3x-ui fork 上的改动记录（与上游 3x-ui 分离记录）。�
 ### 2. “一键安装 Xray+sing-box”（同上文件）
 
 - 新增 `Service.InstallCores(ctx, id)` + `POST /panel/api/xrpanel/servers/install-cores/:id`：SSH 过去装两个独立核心，不装 3x-ui、不建面板、不建 systemd 单元，只把二进制放到远程入站部署器最先找的位置。
-- 版本选择（明说，不悄悄猜）：**Xray 固定 v26.10.31**，就是面板本机跑的版本（3-feature 版自带 Xray 26.10.31），远程节点与本地行为一致；**sing-box 面板里没有任何固定版本**（greencloud 上从来没有），脚本在安装时用 GitHub API 取最新稳定版，API 不通时回落到 v1.11.14（最后确认过的稳定 1.11.x），解析到的 tag 以 `XR_SINGBOX_TAG=` 回显，实际装上的版本以 `sing-box version` 校验结果为准。
-- 脚本步骤（每步都有标记，失败即停并报出步骤名）：`uname -m` 判架构（x86_64 → Xray `Xray-linux-64.zip` / sing-box `linux-amd64`；aarch64 → `Xray-linux-arm64-v8a.zip` / `linux-arm64`；其他架构明确报错退出）→ 缺 `curl`/`unzip`/`tar` 时用 apt-get 装（无 apt-get 则明确报错）→ 已存在可执行的二进制跳过下载（`XR_XRAY_SKIP` / `XR_SINGBOX_SKIP`，重复点按钮安全）→ 下载官方 release（Xray `XTLS/Xray-core`，sing-box `SagerNet/sing-box`）→ 解压、`install -m 0755` 到 `/usr/local/x-ui/bin/xray-linux-amd64` 与 `/usr/local/x-ui/bin/sing-box-linux-amd64`，并建 `/usr/local/x-ui/bin/xray`、`/usr/local/bin/xray`、`/usr/local/x-ui/bin/sing-box`、`/usr/local/bin/sing-box` 软链（与之前 greencloud 手动修的软链一致）→ 分别跑 `xray version` / `sing-box version` 校验，任一版本为空即失败。
+- 版本选择（明说，不悄悄猜）：**Xray 固定 v26.10.31**，就是面板本机跑的版本（3-feature 版自带 Xray 26.10.31），远程节点与本地行为一致；**sing-box 面板里没有任何固定版本**（落地机 上从来没有），脚本在安装时用 GitHub API 取最新稳定版，API 不通时回落到 v1.11.14（最后确认过的稳定 1.11.x），解析到的 tag 以 `XR_SINGBOX_TAG=` 回显，实际装上的版本以 `sing-box version` 校验结果为准。
+- 脚本步骤（每步都有标记，失败即停并报出步骤名）：`uname -m` 判架构（x86_64 → Xray `Xray-linux-64.zip` / sing-box `linux-amd64`；aarch64 → `Xray-linux-arm64-v8a.zip` / `linux-arm64`；其他架构明确报错退出）→ 缺 `curl`/`unzip`/`tar` 时用 apt-get 装（无 apt-get 则明确报错）→ 已存在可执行的二进制跳过下载（`XR_XRAY_SKIP` / `XR_SINGBOX_SKIP`，重复点按钮安全）→ 下载官方 release（Xray `XTLS/Xray-core`，sing-box `SagerNet/sing-box`）→ 解压、`install -m 0755` 到 `/usr/local/x-ui/bin/xray-linux-amd64` 与 `/usr/local/x-ui/bin/sing-box-linux-amd64`，并建 `/usr/local/x-ui/bin/xray`、`/usr/local/bin/xray`、`/usr/local/x-ui/bin/sing-box`、`/usr/local/bin/sing-box` 软链（与之前 落地机 手动修的软链一致）→ 分别跑 `xray version` / `sing-box version` 校验，任一版本为空即失败。
 - 只在两个版本都校验通过才报成功；下载、解压、安装、校验任一步失败都返回确切步骤 + 完整输出，存 `cores-failed`，**部分安装永不报成功**。这是独立的显式按钮，**没有接进 Hysteria2 部署路径**：用户 2026-11-28 01:34 已明确 sing-box 自动装先不做，缺 sing-box 时 Hysteria2 部署仍像以前一样明确失败。
 
 ### 3. 前端（`ServersPage.tsx`）
@@ -421,17 +425,17 @@ XRPanel 在 3x-ui fork 上的改动记录（与上游 3x-ui 分离记录）。�
 
 ### 仍未验证（不得谎称已验证）
 
-- 新二进制尚未装到 zoro 上；装上后需在真机（最好一台全新服务器）验证：BBR 按钮在已开/未开两种状态下的表现、Xray+sing-box 按钮在 x86_64 与 aarch64 上的下载安装与版本校验、装完后直接从面板新建远程节点（不再先装 3x-ui）是否一次成功、下载失败（无网 / GitHub 不通）时是否明确报错且不报成功。
+- 新二进制尚未装到 中转机 上；装上后需在真机（最好一台全新服务器）验证：BBR 按钮在已开/未开两种状态下的表现、Xray+sing-box 按钮在 x86_64 与 aarch64 上的下载安装与版本校验、装完后直接从面板新建远程节点（不再先装 3x-ui）是否一次成功、下载失败（无网 / GitHub 不通）时是否明确报错且不报成功。
 - sing-box 的最新稳定版是在安装时解析的，若 GitHub API 返回的 tag 没有对应 linux 资产，安装会明确失败——届时按报错里的 tag 检查，不应悄悄改回旧版。
 
 ## 六项改进：保留端口自动加、绑定一键更新、部署前预检、去赞助商、侧栏上移、SOCKS5 重做（2026-11-28 凌晨，本地完成，未上真机）
 
-背景：2026-11-28 00:00–01:00 的诊断留下六项待改（见 MEMORY.md）：订阅端口 2096 要手动加保留端口才可用；绑定加端口后要取消再部署；远程下发 clients 为空导致 HK-1 有握手无数据；greencloud 攒了 3 个残留单元，停错一个就断了 21858；SOCKS5 页只有中转机+端口+账号。
+背景：2026-11-28 00:00–01:00 的诊断留下六项待改（见 MEMORY.md）：订阅端口 2096 要手动加保留端口才可用；绑定加端口后要取消再部署；远程下发 clients 为空导致 HK-1 有握手无数据；落地机 攒了 3 个残留单元，停错一个就断了 21858；SOCKS5 页只有中转机+端口+账号。
 
 ### 1. 新入站自动加保留端口（`internal/xrpanel/ports.go`, `service.go`, `internal/web/controller/inbound.go`）
 
-- `ReservedPortsFor` 现在固定包含订阅端口 2096（`DefaultSubPort`），与 3500/51820/SSH 同级：整机绑定再也不会把 zoro 自己的 2096 转发到落地机——2026-11-28 00:00 订阅链接不可用的根因。
-- 新增 `Service.ReserveInboundPort(serverID, port)`（幂等，只加不减）与 `SyncReservedInboundPorts(relayID)`：同步时只给三类端口加保留——本地入站（跑在面板本机上）、部署到本中转机自身的远程入站；部署到别的服务器的远程入站**不加**，它的流量必须经 DNAT 穿过中转机（HK-1 21858 经 zoro 转 greencloud 就是这条路；错加会直接断节点）。
+- `ReservedPortsFor` 现在固定包含订阅端口 2096（`DefaultSubPort`），与 3500/51820/SSH 同级：整机绑定再也不会把 中转机 自己的 2096 转发到落地机——2026-11-28 00:00 订阅链接不可用的根因。
+- 新增 `Service.ReserveInboundPort(serverID, port)`（幂等，只加不减）与 `SyncReservedInboundPorts(relayID)`：同步时只给三类端口加保留——本地入站（跑在面板本机上）、部署到本中转机自身的远程入站；部署到别的服务器的远程入站**不加**，它的流量必须经 DNAT 穿过中转机（HK-1 21858 经 中转机 转 落地机 就是这条路；错加会直接断节点）。
 - 新增 `Service.ReserveInboundPortOnDeployedRelays(port)`：本地入站创建/改端口前先在所有已部署绑定的中转机上加保留，失败直接拦在建行之前；远程入站由 `DeployRemoteInbound` 在目标机上自动加保留（再过端口检查，所以已部署绑定的中转机自身作目标时也不会被自己的 DNAT 拦住）。
 - `CheckRemoteInboundPort` 改为只拦系统端口（3500/2096/SSH/WireGuard，`IsSystemReservedPort`）：自动加上保留列表的入站端口不再被自己的检查拦住；绑定检查只在端口**不在**保留列表时才拦。
 - `DeployBinding` 开头先 `SyncReservedInboundPorts`，重部署自动捡起新建入站的端口。
@@ -490,18 +494,18 @@ XRPanel 在 3x-ui fork 上的改动记录（与上游 3x-ui 分离记录）。�
 
 ### 仍未验证（不得谎称已验证）
 
-- 新二进制尚未装到 zoro 上；装上后需验证：远程入站一次下发成功且 clients 已注入（不再空）、订阅三体回刷地址统一为域名、绑定“更新绑定”端到端、新服务器预检路径、SOCKS5 选客户/入站后部署、删除远程入站时目标机单元确实被清掉。
+- 新二进制尚未装到 中转机 上；装上后需验证：远程入站一次下发成功且 clients 已注入（不再空）、订阅三体回刷地址统一为域名、绑定“更新绑定”端到端、新服务器预检路径、SOCKS5 选客户/入站后部署、删除远程入站时目标机单元确实被清掉。
 - Hysteria2 真机连通、Docker 全流程、远程入站流量统计仍未验证。
 - 已部署绑定在重部署时会先跑一次 `SyncReservedInboundPorts`：它会把面板里所有本地入站端口加进中转机保留列表（按“面板本机即中转机”的常规部署假设）；若面板本机与中转机不是同一台，这个同步是保守多加而非漏加。
 
 ## 远程部署两个真机 bug 修复（2026-11-27 深夜）
 
-背景：3-feature 版装到 zoro 后，在面板建 HK-1（vmess，部署到 greencloud）连续失败，`xr_remote_inbounds` 记录 id 7、id 8 各暴露一个 bug。下面上一节第 1 条里“xray 用 `command -v xray` 否则 `/usr/local/x-ui/bin/xray`”的描述已被本节取代。
+背景：3-feature 版装到 中转机 后，在面板建 HK-1（vmess，部署到 落地机）连续失败，`xr_remote_inbounds` 记录 id 7、id 8 各暴露一个 bug。下面上一节第 1 条里“xray 用 `command -v xray` 否则 `/usr/local/x-ui/bin/xray`”的描述已被本节取代。
 
 ### Bug 1 — xray 二进制找不到（id 7）
 
 - 日志：`Failed to add the host to the list of known hosts (/root/.ssh/known_hosts).` + `ERROR: xray binary not found on this server (looked in PATH and the 3x-ui install path)`，部署 exit 1。
-- 根因：部署脚本只找 `command -v xray`，否则 `/usr/local/x-ui/bin/xray`；但 3x-ui 实际安装的是 `/usr/local/x-ui/bin/xray-linux-amd64`（greencloud 上 37,433,470 字节，2026-08-22），PATH 里也没有 xray，`[ -x "$BIN" ]` 检查失败。
+- 根因：部署脚本只找 `command -v xray`，否则 `/usr/local/x-ui/bin/xray`；但 3x-ui 实际安装的是 `/usr/local/x-ui/bin/xray-linux-amd64`（落地机 上 37,433,470 字节，2026-08-22），PATH 里也没有 xray，`[ -x "$BIN" ]` 检查失败。
 - 修复（`internal/xrpanel/remote_inbound.go`）：BIN 解析改为 `command -v xray` → `/usr/local/x-ui/bin/xray-linux-amd64` → `/usr/local/x-ui/bin/xray` → `/usr/local/bin/xray`，逐个 `[ -x "$BIN" ]` 检查，都没有才报错退出；sing-box 同理先找 `/usr/local/x-ui/bin/sing-box-linux-amd64`，再找 `/usr/local/bin/sing-box`、`/usr/local/x-ui/bin/sing-box`。
 
 ### Bug 2 — systemd 单元 203/EXEC（id 8）
@@ -512,7 +516,7 @@ XRPanel 在 3x-ui fork 上的改动记录（与上游 3x-ui 分离记录）。�
 
 ### 真机验证（手动修复，代码修复前）
 
-- greencloud 上手动 `ln -sf /usr/local/x-ui/bin/xray-linux-amd64 /usr/local/x-ui/bin/xray`（及 `/usr/local/bin/xray`），再手动把 `xrpanel-inbound-9.service` 的 ExecStart 改成 `/usr/local/x-ui/bin/xray run -config /etc/xrpanel/inbounds/9.json`，`daemon-reload` + `restart` 后 unit 已 `active (running)`，Xray 26.6.27 启动，读取 `/etc/xrpanel/inbounds/9.json`。
+- 落地机 上手动 `ln -sf /usr/local/x-ui/bin/xray-linux-amd64 /usr/local/x-ui/bin/xray`（及 `/usr/local/bin/xray`），再手动把 `xrpanel-inbound-9.service` 的 ExecStart 改成 `/usr/local/x-ui/bin/xray run -config /etc/xrpanel/inbounds/9.json`，`daemon-reload` + `restart` 后 unit 已 `active (running)`，Xray 26.6.27 启动，读取 `/etc/xrpanel/inbounds/9.json`。
 - 注意：9 号入站是手动修好的，面板库里那次创建下发失败已被回滚，面板不认它；它只证明两个根因判断正确，不等于代码修复已在真机验证。
 
 ### 本地验证（本次，全部通过）
@@ -525,8 +529,8 @@ XRPanel 在 3x-ui fork 上的改动记录（与上游 3x-ui 分离记录）。�
 
 ### 仍未验证（不得谎称已验证）
 
-- 新二进制尚未装到 zoro 上；装上后需再建一次远程节点到 greencloud，验证下发一次成功、unit 起来、端口监听、客户端连通。
-- 订阅替换回刷（三种体）、Hysteria2 真机连通、Docker 全流程仍未验证；`known_hosts` 那行警告（zoro 上 `/root/.ssh/known_hosts` 写不进去）是警告不是主因，未处理。
+- 新二进制尚未装到 中转机 上；装上后需再建一次远程节点到 落地机，验证下发一次成功、unit 起来、端口监听、客户端连通。
+- 订阅替换回刷（三种体）、Hysteria2 真机连通、Docker 全流程仍未验证；`known_hosts` 那行警告（中转机 上 `/root/.ssh/known_hosts` 写不进去）是警告不是主因，未处理。
 
 ## 入站选服务器 SSH 下发 + 订阅替换真正接线 + 协议组合端口随机（2026-11-27 晚）
 
@@ -582,11 +586,11 @@ XRPanel 在 3x-ui fork 上的改动记录（与上游 3x-ui 分离记录）。�
 
 ### 仍未在真机验证（不得谎称已验证）
 
-- 真机 SSH 下发远程入站（greencloud/zoro 上的独立单元是否起来、端口是否监听、客户端是否连通）、真机订阅回刷（客户端拉取替换后订阅是否正常、INCY/Clash/sing-box 三种体）、Hysteria2 真机连通、Docker 全流程。
+- 真机 SSH 下发远程入站（落地机/中转机 上的独立单元是否起来、端口是否监听、客户端是否连通）、真机订阅回刷（客户端拉取替换后订阅是否正常、INCY/Clash/sing-box 三种体）、Hysteria2 真机连通、Docker 全流程。
 - 远程入站的流量统计不在面板本地 Xray 里，面板侧看不到这部分入站的实时流量（入站行在库里，统计需远端核心上报，暂未做）。
 - 编辑已部署远程入站需先取消部署再改（有明确报错提示，未做自动重部署）。
 
-### 部署说明（本次更新到 zoro 的方式）
+### 部署说明（本次更新到 中转机 的方式）
 
 不重装 3X-UI：先备份 `/etc/x-ui/x-ui.db`、`/root/cert`、旧二进制，再把新二进制传到 `/usr/local/x-ui/x-ui` 覆盖，`systemctl restart x-ui`，验证面板能打开。新表（`xr_relay_config`、`xr_remote_inbounds`）随面板启动 AutoMigrate 自动建表；旧数据不动。
 
@@ -600,7 +604,7 @@ XRPanel 在 3x-ui fork 上的改动记录（与上游 3x-ui 分离记录）。�
 - 前端 `Socks5Page.tsx`：删掉 B 落地机下拉框，只留中转机选择 + SOCKS5 端口/账号/密码；列表链路列改成只显示中转机；连接信息仍为中转机 `IP:端口:账号:******`，密码后端永不回显。
 - 整机绑定与单端口规则**未动**，仍保留 `landingId`。
 - 验证（本地）：`gofmt` 干净、`go vet ./internal/xrpanel/...` 通过、`go test -count=1 ./internal/xrpanel/...` 通过；前端 `npm run build` 通过（6.94s）、`npx tsc --noEmit` 通过，新 `Socks5Page` chunk 已编进 `internal/web/dist/`。`npm install` 未跑：它触发了 npmjs.org 访问确认卡片，本地 `node_modules` 已在，直接构建通过；全新干净安装时需用户先放行该确认。
-- 二进制 `build/x-ui`（78M，ELF x86-64，`-v` 报 3.11.0）重建后装到 zoro（2026-11-27 晚，服务器在 Xboard/SSL 做完后又被重置过一次，见安装记录）。
+- 二进制 `build/x-ui`（78M，ELF x86-64，`-v` 报 3.11.0）重建后装到 中转机（2026-11-27 晚，服务器在 Xboard/SSL 做完后又被重置过一次，见安装记录）。
 - 安装记录（2026-11-27 晚）：服务器重置后是空的 Ubuntu 24.04.1（uptime 16 分钟），Xboard/Docker/Caddy/swap 全没了，`relay.example.com` 解析正常但 https/8081 均不通；无 Caddy 证书可复用。装机时新建 1G swap，装好依赖，Xray 用上游 v3.11.0 bin 资产，面板端口 3500、`webBasePath /o26PlJnqU5zDUdmuBf/`，本地 `http://127.0.0.1:3500/o26PlJnqU5zDUdmuBf/` 返回 200，数据库里 `xr_socks5_relays` 已无 `landing_id` 列。证书未完成：acme.sh 安装脚本跑完后触发执行风险检查，要求用户用 plain 话确认后才能继续用它签发，签发步骤（`--issue --standalone -d relay.example.com --server letsencrypt` + `installcert` 到 `/root/cert/relay.example.com/` + `x-ui setting -webCert/-webCertKey` + 重启）待确认后做；当前面板为 HTTP。
 
 ## 协议 / 订阅中转模块（2026-11-27；2026-11-27 晚范围更正后）
@@ -785,8 +789,8 @@ XRPanel 在 3x-ui fork 上的改动记录（与上游 3x-ui 分离记录）。�
     `./acme/` → `/root/.acme.sh/`，数据库/证书/续期状态持久化。
   - 域名绑定与证书：**保留 3x-ui 原有逻辑，已核对**——面板域名一次申请
     （acme.sh），全节点共用一张证书；Nginx 443 反代两种做法（面板挂证书
-    / Nginx 终结 TLS）；首次添加服务器只给示例（zoro `203.0.113.10`
-    SSH `22022`、greencloud `203.0.113.20`），不硬编码默认添加。
+    / Nginx 终结 TLS）；首次添加服务器只给示例（中转机 `203.0.113.10`
+    SSH `22022`、落地机 `203.0.113.20`），不硬编码默认添加。
 - Makefile：新增 `xrpanel-vet` / `xrpanel-test` / `xrpanel-verify`
   三个目标（只跑 `./internal/xrpanel/...`，上游目标未动）。
 - `install.sh`：顶部只加 XRPanel fork 注释（指去 `XRPanel-INSTALL.md` §A，
@@ -941,8 +945,8 @@ SOCKS5 / Nginx 后端模块”一节为工具链模块按文件所见汇总，�
 
 ### 示例服务器（只写文档，不硬编码）
 
-- 中转 `zoro`：`203.0.113.10`，SSH 端口 `22022`，CN2 GIA，洛杉矶。
-- 落地 `greencloud`：`203.0.113.20`，香港，普通线路。
+- 中转 `中转机`：`203.0.113.10`，SSH 端口 `22022`，CN2 GIA，洛杉矶。
+- 落地 `落地机`：`203.0.113.20`，香港，普通线路。
 - 以上两台**未**预置进数据库、不作为默认已添加；用户需在新面板手动
   添加服务器并补 SSH 信息。
 
