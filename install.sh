@@ -10,7 +10,7 @@ plain='\033[0m'
 # tarball (not upstream 3x-ui) from github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases.
 # One-click install (after publishing) -- download to a file first, never
 # pipe curl into a shell:
-#   curl -fsSL https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/main/install.sh -o /tmp/xrpanel-install.sh && bash /tmp/xrpanel-install.sh
+#   curl -fsSL https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest/download/install.sh -o /tmp/xrpanel-install.sh && curl -fsSL https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest/download/install.sh.sha256 -o /tmp/xrpanel-install.sh.sha256 && (cd /tmp && sha256sum -c xrpanel-install.sh.sha256) && bash /tmp/xrpanel-install.sh
 # The release tarball (x-ui-linux-<arch>.tar.gz, plus a .sha256 sidecar)
 # ships x-ui.sh and the service files inside it, all from the same fork
 # repo and tag, so a fork install never mixes in upstream files. Only
@@ -21,9 +21,9 @@ plain='\033[0m'
 # by both.
 #
 # Release source (override with env vars to point at another fork):
-#   XUI_REPO_OWNER is the GitHub username/org that owns the fork. The default
-#   below is a placeholder — replace it with the real username before
-#   publishing, or export XUI_REPO_OWNER=<username> when running the script.
+#   XUI_REPO_OWNER is the GitHub username/org that owns the fork's public
+#   releases repository; the default below is the real one. Export
+#   XUI_REPO_OWNER=<username> only to install from a different fork.
 XUI_REPO_OWNER="${XUI_REPO_OWNER:=weeeeili}"
 XUI_REPO_NAME="${XUI_REPO_NAME:=CX-3XUI-Releases}"
 xui_folder="${XUI_MAIN_FOLDER:=/usr/local/x-ui}"
@@ -54,11 +54,12 @@ arch() {
         armv6* | armv6) echo 'armv6' ;;
         armv5* | armv5) echo 'armv5' ;;
         s390x) echo 's390x' ;;
-        *) echo -e "${green}Unsupported CPU architecture! ${plain}" && rm -f "$(realpath "$0")" && exit 1 ;;
+        *) echo -e "${red}Unsupported CPU architecture: $(uname -m)${plain}" >&2; return 1 ;;
     esac
 }
 
-echo "Arch: $(arch)"
+arch_value="$(arch)" || { echo "Unsupported CPU architecture: $(uname -m)" >&2; exit 1; }
+echo "Arch: ${arch_value}"
 
 # Non-interactive mode: triggered explicitly via XUI_NONINTERACTIVE=1, or
 # implicitly when stdin is not a TTY (e.g. cloud-init, a piped script).
@@ -69,6 +70,59 @@ else
     NONINTERACTIVE=0
 fi
 export NONINTERACTIVE
+
+# Signal/exit safety (same contract as update.sh): a TERM/INT mid-install
+# must not leave a half-swapped installation, a staging directory, a
+# downloaded archive, the mkdir-fallback maintenance lock, or orphaned
+# child processes (curl/apt/acme) behind. Before the swap nothing has
+# been touched, so cleanup + exit is enough; after the swap (the old
+# installation sits in old_install_backup) the previous installation is
+# restored before exiting. Power loss cannot trap; the old folder is
+# kept beside the new one until the health check passes, so it can be
+# moved back by hand.
+old_install_backup=""
+install_staging_dir=""
+install_archive_file=""
+install_lock_dir=""
+install_done=0
+
+_install_cleanup_transient() {
+    [[ -n "${install_staging_dir}" ]] && rm -rf "${install_staging_dir}"
+    [[ -n "${install_archive_file}" ]] && rm -f "${install_archive_file}"
+    [[ -n "${install_lock_dir}" ]] && rm -rf "${install_lock_dir}"
+    install_staging_dir="" install_archive_file="" install_lock_dir=""
+}
+
+_install_interrupted() {
+    local code="$1"
+    trap - TERM INT EXIT
+    # Kill foreground/background children (curl, apt, acme.sh) so none
+    # outlives the installer holding ports or the package-manager lock.
+    local child
+    for child in $(jobs -p); do
+        kill "${child}" > /dev/null 2>&1 || true
+    done
+    echo -e "${red}Install interrupted by signal ${code}.${plain}" >&2
+    if [[ "${install_done}" -ne 1 && -n "${old_install_backup}" && -d "${old_install_backup}" ]]; then
+        rollback_install
+    fi
+    _install_cleanup_transient
+    exit "${code}"
+}
+trap '_install_interrupted 143' TERM
+trap '_install_interrupted 130' INT
+
+_install_on_exit() {
+    local code=$?
+    # A failure exit after the swap that no explicit path rolled back
+    # (e.g. a future early exit added below) still restores the old
+    # installation instead of leaving the panel down half-installed.
+    if [[ "${code}" -ne 0 && "${install_done}" -ne 1 && -n "${old_install_backup}" && -d "${old_install_backup}" ]]; then
+        rollback_install
+    fi
+    _install_cleanup_transient
+}
+trap _install_on_exit EXIT
 
 # Simple helpers
 is_ipv4() {
@@ -109,8 +163,14 @@ is_port_in_use() {
     fi
     if command -v lsof > /dev/null 2>&1; then
         lsof -nP -iTCP:${port} -sTCP:LISTEN > /dev/null 2>&1 && return 0
+        return 1
     fi
-    return 1
+    # No socket tools installed (the old code then reported every port
+    # free): parse /proc/net/tcp{,6} directly. State 0A = LISTEN, the
+    # local port is hex after the colon in field 2.
+    local hex_port
+    hex_port=$(printf '%04X' "${port}")
+    awk -v p=":${hex_port}$" '$2 ~ p && $4 == "0A" {found = 1} END {exit !found}' /proc/net/tcp /proc/net/tcp6 2> /dev/null
 }
 
 normalize_panel_port() {
@@ -184,29 +244,29 @@ select_panel_port() {
 install_base() {
     case "${release}" in
         ubuntu | debian | armbian)
-            apt-get update && apt-get install -y -q cron curl tar tzdata socat ca-certificates openssl
+            apt-get update && apt-get install -y -q cron curl tar tzdata socat ca-certificates openssl util-linux coreutils iproute2
             ;;
         fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol)
-            dnf makecache -y && dnf install -y -q cronie curl tar tzdata socat ca-certificates openssl
+            dnf makecache -y && dnf install -y -q cronie curl tar tzdata socat ca-certificates openssl util-linux coreutils iproute
             ;;
         centos)
             if [[ "${VERSION_ID}" =~ ^7 ]]; then
-                yum makecache -y && yum install -y cronie curl tar tzdata socat ca-certificates openssl
+                yum makecache -y && yum install -y cronie curl tar tzdata socat ca-certificates openssl util-linux coreutils iproute
             else
-                dnf makecache -y && dnf install -y -q cronie curl tar tzdata socat ca-certificates openssl
+                dnf makecache -y && dnf install -y -q cronie curl tar tzdata socat ca-certificates openssl util-linux coreutils iproute
             fi
             ;;
         arch | manjaro | parch)
-            pacman -Sy --noconfirm cronie curl tar tzdata socat ca-certificates openssl
+            pacman -Sy --noconfirm cronie curl tar tzdata socat ca-certificates openssl util-linux coreutils iproute2
             ;;
         opensuse-tumbleweed | opensuse-leap)
-            zypper refresh && zypper -q install -y cron curl tar timezone socat ca-certificates openssl
+            zypper refresh && zypper -q install -y cron curl tar timezone socat ca-certificates openssl util-linux coreutils iproute2
             ;;
         alpine)
-            apk update && apk add dcron curl tar tzdata socat ca-certificates openssl
+            apk update && apk add dcron curl tar tzdata socat ca-certificates openssl util-linux coreutils iproute2
             ;;
         *)
-            apt-get update && apt-get install -y -q cron curl tar tzdata socat ca-certificates openssl
+            apt-get update && apt-get install -y -q cron curl tar tzdata socat ca-certificates openssl util-linux coreutils iproute2
             ;;
     esac
 }
@@ -218,6 +278,91 @@ gen_random_string() {
         | head -c "$length"
 }
 
+# Unified maintenance lock (same file the Go panel and update.sh flock):
+# install must not overlap a backup/import/update.
+acquire_maintenance_lock() {
+    local lock_dir="${XUI_DB_FOLDER:-/etc/x-ui}"
+    local wait_s="${XUI_MAINT_LOCK_WAIT:-0}"
+    [[ "${wait_s}" =~ ^[0-9]+$ ]] || wait_s=0
+    mkdir -p "${lock_dir}" 2> /dev/null || true
+    exec 9> "${lock_dir}/.x-ui-maintenance.lock" || { echo -e "${red}Cannot open the maintenance lock file in ${lock_dir}.${plain}" >&2; exit 1; }
+    if command -v flock > /dev/null 2>&1; then
+        if ! flock -w "${wait_s}" 9; then
+            echo -e "${red}Another maintenance operation (backup, import, install or update) is in progress; wait for it to finish and retry.${plain}" >&2
+            exit 1
+        fi
+        return 0
+    fi
+    local lock_d="${lock_dir}/.x-ui-maintenance.lock.d" waited=0 owner=""
+    while ! mkdir "${lock_d}" 2> /dev/null; do
+        owner="$(cat "${lock_d}/pid" 2> /dev/null)"
+        if [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2> /dev/null; then
+            rm -rf "${lock_d}"
+            continue
+        fi
+        if [[ "${waited}" -ge "${wait_s}" ]]; then
+            echo -e "${red}Another maintenance operation (backup, import, install or update) is in progress; wait for it to finish and retry.${plain}" >&2
+            exit 1
+        fi
+        sleep 1; waited=$((waited + 1))
+    done
+    echo $$ > "${lock_d}/pid"
+    install_lock_dir="${lock_d}"
+}
+
+# Fail fast on misspelled mode env vars instead of silently downgrading
+# (unknown XUI_SSL_MODE used to mean "no SSL", unknown XUI_DB_TYPE meant
+# SQLite — both invisible in non-interactive installs).
+validate_install_env() {
+    case "${XUI_DB_TYPE:-}" in
+        "" | sqlite | sqlite3 | postgres | postgresql | pg) ;;
+        *)
+            echo -e "${red}Invalid XUI_DB_TYPE='${XUI_DB_TYPE}': use sqlite or postgres. Aborting instead of guessing.${plain}" >&2
+            exit 1
+            ;;
+    esac
+    case "${XUI_SSL_MODE:-}" in
+        "" | domain | ip | none) ;;
+        *)
+            echo -e "${red}Invalid XUI_SSL_MODE='${XUI_SSL_MODE}': use domain, ip or none. Aborting instead of silently skipping SSL.${plain}" >&2
+            exit 1
+            ;;
+    esac
+    case "${XUI_NONINTERACTIVE:-}" in
+        "" | 0 | 1) ;;
+        *)
+            echo -e "${red}Invalid XUI_NONINTERACTIVE='${XUI_NONINTERACTIVE}': use 0 or 1.${plain}" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# run_setting_checked <args...>: run a panel setting/cert write and
+# require both exit 0 and no error text (released CLIs have printed
+# errors while exiting 0). Callers must not print credentials/URLs for
+# a write this rejected.
+run_setting_checked() {
+    local output status=0
+    output=$("${xui_folder}/x-ui" "$@" 2>&1) || status=$?
+    printf '%s\n' "${output}"
+    if [[ "${status}" -ne 0 ]] || grep -qiE 'failed|error info' <<< "${output}"; then
+        return 1
+    fi
+    return 0
+}
+
+# read_or_abort VARNAME PROMPT: interactive read that aborts on EOF
+# instead of looping forever on empty input.
+read_or_abort() {
+    local __var="$1" __prompt="$2"
+    # shellcheck disable=SC2229
+    if ! read -rp "$__prompt" "$__var"; then
+        echo "Cannot read input (EOF); aborting." >&2
+        return 1
+    fi
+}
+
+
 # prompt_or_default VARNAME "prompt text" "default" [ENV_NAME]
 # Interactive: read into VARNAME. Non-interactive: VARNAME = ${ENV_NAME:-default}.
 # ENV_NAME defaults to VARNAME when omitted. Keeps every interactive prompt
@@ -227,8 +372,13 @@ prompt_or_default() {
     if [[ "$NONINTERACTIVE" == "1" ]]; then
         printf -v "$__var" '%s' "${!__env:-$__default}"
     else
+        # EOF must abort, not fall through with an empty/default value
+        # the operator never chose (and never loop on it).
         # shellcheck disable=SC2229
-        read -rp "$__prompt" "$__var"
+        if ! read -rp "$__prompt" "$__var"; then
+            echo "Cannot read input (EOF); aborting." >&2
+            return 1
+        fi
     fi
 }
 
@@ -540,17 +690,49 @@ download_and_run_script() {
     return ${rc}
 }
 
+# acme.sh is pinned to a specific release tag archive instead of the
+# get.acme.sh latest-installer: an unpinned remote script with
+# auto-upgrade enabled means the code handling TLS keys changes under
+# us at any time. Upstream publishes no checksum for the archive, so
+# the installed version string is verified after install and
+# auto-upgrade is disabled.
+ACME_PINNED_VERSION="3.1.8"
 install_acme() {
-    echo -e "${green}Installing acme.sh for SSL certificate management...${plain}"
-    if ! download_and_run_script "https://get.acme.sh" sh quiet; then
-        echo -e "${red}Failed to install acme.sh${plain}"
+    echo -e "${green}Installing acme.sh ${ACME_PINNED_VERSION} (pinned) for SSL certificate management...${plain}"
+    local tmp_dir archive
+    tmp_dir="$(mktemp -d)" || return 1
+    archive="${tmp_dir}/acme.tar.gz"
+    if ! curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 15 --max-time 300 -o "${archive}" "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${ACME_PINNED_VERSION}.tar.gz"; then
+        echo -e "${red}Failed to download acme.sh ${ACME_PINNED_VERSION}${plain}"
+        rm -rf "${tmp_dir}"
         return 1
     fi
+    if ! tar -xzf "${archive}" -C "${tmp_dir}" > /dev/null 2>&1 || [[ ! -x "${tmp_dir}/acme.sh-${ACME_PINNED_VERSION}/acme.sh" ]]; then
+        echo -e "${red}Downloaded acme.sh archive is invalid${plain}"
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
+    if ! (cd "${tmp_dir}/acme.sh-${ACME_PINNED_VERSION}" && ./acme.sh --install --no-cron --no-profile > /dev/null 2>&1); then
+        # --no-cron/--no-profile may not exist in this version; retry plain.
+        if ! (cd "${tmp_dir}/acme.sh-${ACME_PINNED_VERSION}" && ./acme.sh --install > /dev/null 2>&1); then
+            echo -e "${red}Failed to install acme.sh${plain}"
+            rm -rf "${tmp_dir}"
+            return 1
+        fi
+    fi
+    rm -rf "${tmp_dir}"
     if [[ ! -x ~/.acme.sh/acme.sh ]]; then
         echo -e "${red}acme.sh installer ran but ~/.acme.sh/acme.sh is missing${plain}"
         return 1
     fi
-    echo -e "${green}acme.sh installed successfully${plain}"
+    local installed_version
+    installed_version="$(~/.acme.sh/acme.sh --version 2> /dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+    if [[ "${installed_version}" != "${ACME_PINNED_VERSION}" ]]; then
+        echo -e "${red}acme.sh version mismatch: expected ${ACME_PINNED_VERSION}, got ${installed_version:-unknown}; refusing to use it.${plain}"
+        return 1
+    fi
+    ~/.acme.sh/acme.sh --upgrade --auto-upgrade 0 > /dev/null 2>&1 || true
+    echo -e "${green}acme.sh ${ACME_PINNED_VERSION} installed successfully (auto-upgrade disabled)${plain}"
     return 0
 }
 
@@ -602,7 +784,7 @@ setup_ssl_certificate() {
     fi
 
     # Enable auto-renew
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade > /dev/null 2>&1
+    ~/.acme.sh/acme.sh --upgrade --auto-upgrade 0 > /dev/null 2>&1 || true # pinned version; never self-upgrade
     # Secure permissions: private key readable only by owner
     chmod 600 $certPath/privkey.pem 2> /dev/null
     chmod 644 $certPath/fullchain.pem 2> /dev/null
@@ -612,7 +794,10 @@ setup_ssl_certificate() {
     local webKeyFile="/root/cert/${domain}/privkey.pem"
 
     if [[ -f "$webCertFile" && -f "$webKeyFile" ]]; then
-        ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile" > /dev/null 2>&1
+        if ! run_setting_checked cert -webCert "$webCertFile" -webCertKey "$webKeyFile"; then
+            echo -e "${red}Certificate issued but applying it to the panel failed.${plain}"
+            return 1
+        fi
         echo -e "${green}SSL certificate installed and configured successfully!${plain}"
         return 0
     else
@@ -688,7 +873,7 @@ setup_ip_certificate() {
                 echo -e "${red}Port ${WebPort} is busy; cannot proceed in non-interactive mode.${plain}"
                 return 1
             fi
-            read -rp "Enter another port for acme.sh standalone listener (leave empty to abort): " alt_port
+            read_or_abort alt_port "Enter another port for acme.sh standalone listener (leave empty to abort): " || return 1
             alt_port="${alt_port// /}"
             if [[ -z "${alt_port}" ]]; then
                 echo -e "${red}Port ${WebPort} is busy; cannot proceed.${plain}"
@@ -753,7 +938,7 @@ setup_ip_certificate() {
     echo -e "${green}Certificate files installed successfully${plain}"
 
     # Enable auto-upgrade for acme.sh (ensures cron job runs)
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade > /dev/null 2>&1
+    ~/.acme.sh/acme.sh --upgrade --auto-upgrade 0 > /dev/null 2>&1 || true # pinned version; never self-upgrade
 
     # Secure permissions: private key readable only by owner
     chmod 600 ${certDir}/privkey.pem 2> /dev/null
@@ -761,9 +946,7 @@ setup_ip_certificate() {
 
     # Configure panel to use the certificate
     echo -e "${green}Setting certificate paths for the panel...${plain}"
-    ${xui_folder}/x-ui cert -webCert "${certDir}/fullchain.pem" -webCertKey "${certDir}/privkey.pem"
-
-    if [ $? -ne 0 ]; then
+    if ! run_setting_checked cert -webCert "${certDir}/fullchain.pem" -webCertKey "${certDir}/privkey.pem"; then
         echo -e "${yellow}Warning: Could not set certificate paths automatically${plain}"
         echo -e "${yellow}Certificate files are at:${plain}"
         echo -e "  Cert: ${certDir}/fullchain.pem"
@@ -786,9 +969,8 @@ ssl_cert_issue() {
     # check for acme.sh first
     if ! command -v ~/.acme.sh/acme.sh &> /dev/null; then
         echo "acme.sh could not be found. Installing now..."
-        # download_and_run_script keeps the caller's working directory
-        # unchanged; see install_acme() for why that matters here.
-        if ! download_and_run_script "https://get.acme.sh" sh; then
+        # Pinned acme.sh install (never the unpinned latest installer).
+        if ! install_acme; then
             echo -e "${red}Failed to install acme.sh${plain}"
             return 1
         else
@@ -806,7 +988,7 @@ ssl_cert_issue() {
         fi
     else
         while true; do
-            read -rp "Please enter your domain name: " domain
+            read_or_abort domain "Please enter your domain name: " || return 1
             domain="${domain// /}" # Trim whitespace
 
             if [[ -z "$domain" ]]; then
@@ -900,13 +1082,13 @@ ssl_cert_issue() {
     if [[ "$NONINTERACTIVE" == "1" ]]; then
         setReloadcmd="n"
     else
-        read -rp "Would you like to modify --reloadcmd for ACME? (y/n): " setReloadcmd
+        read_or_abort setReloadcmd "Would you like to modify --reloadcmd for ACME? (y/n): " || return 1
     fi
     if [[ "$setReloadcmd" == "y" || "$setReloadcmd" == "Y" ]]; then
         echo -e "\n${green}\t1.${plain} Preset: systemctl reload nginx ; systemctl restart x-ui"
         echo -e "${green}\t2.${plain} Input your own command"
         echo -e "${green}\t0.${plain} Keep default reloadcmd"
-        read -rp "Choose an option: " choice
+        read_or_abort choice "Choose an option: " || return 1
         case "$choice" in
             1)
                 echo -e "${green}Reloadcmd is: systemctl reload nginx ; systemctl restart x-ui${plain}"
@@ -914,7 +1096,7 @@ ssl_cert_issue() {
                 ;;
             2)
                 echo -e "${yellow}It's recommended to put x-ui restart at the end${plain}"
-                read -rp "Please enter your custom reloadcmd: " reloadCmd
+                read_or_abort reloadCmd "Please enter your custom reloadcmd: " || return 1
                 echo -e "${green}Reloadcmd is: ${reloadCmd}${plain}"
                 ;;
             *)
@@ -970,14 +1152,17 @@ ssl_cert_issue() {
     if [[ "$NONINTERACTIVE" == "1" ]]; then
         setPanel="y"
     else
-        read -rp "Would you like to set this certificate for the panel? (y/n): " setPanel
+        read_or_abort setPanel "Would you like to set this certificate for the panel? (y/n): " || return 1
     fi
     if [[ "$setPanel" == "y" || "$setPanel" == "Y" ]]; then
         local webCertFile="/root/cert/${domain}/fullchain.pem"
         local webKeyFile="/root/cert/${domain}/privkey.pem"
 
         if [[ -f "$webCertFile" && -f "$webKeyFile" ]]; then
-            ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
+            if ! run_setting_checked cert -webCert "$webCertFile" -webCertKey "$webKeyFile"; then
+                echo -e "${red}Error: applying the certificate to the panel failed; it is NOT using HTTPS.${plain}"
+                return 1
+            fi
             echo -e "${green}Certificate paths set for the panel${plain}"
             echo -e "${green}Certificate File: $webCertFile${plain}"
             echo -e "${green}Private Key File: $webKeyFile${plain}"
@@ -1003,7 +1188,9 @@ prompt_and_setup_ssl() {
     local server_ip="$3"
 
     local ssl_choice=""
-    SSL_SCHEME="https"
+    # http until a certificate is actually applied: the old default
+    # printed an https:// access URL even when SSL setup had failed.
+    SSL_SCHEME="http"
 
     echo -e "${yellow}Choose SSL certificate setup method:${plain}"
     echo -e "${green}1.${plain} Let's Encrypt for Domain (90-day validity, auto-renews)"
@@ -1018,12 +1205,12 @@ prompt_and_setup_ssl() {
             ip) ssl_choice="2" ;;
             none | "") ssl_choice="4" ;;
             *)
-                echo -e "${yellow}Unknown XUI_SSL_MODE='${XUI_SSL_MODE}', defaulting to none (HTTP).${plain}"
-                ssl_choice="4"
+                echo -e "${red}Unknown XUI_SSL_MODE='${XUI_SSL_MODE}'; use domain, ip or none.${plain}" >&2
+                return 1
                 ;;
         esac
     else
-        read -rp "Choose an option (default 2 for IP): " ssl_choice
+        read_or_abort ssl_choice "Choose an option (default 2 for IP): " || return 1
         ssl_choice="${ssl_choice// /}" # Trim whitespace
 
         # Default to 2 (IP cert) if input is empty or invalid (not 1, 3 or 4)
@@ -1044,14 +1231,17 @@ prompt_and_setup_ssl() {
 
                 if [[ -n "${cert_domain}" ]]; then
                     SSL_HOST="${cert_domain}"
+                    SSL_SCHEME="https"
                     echo -e "${green}✓ SSL certificate configured successfully with domain: ${cert_domain}${plain}"
                 else
-                    echo -e "${yellow}SSL setup may have completed, but domain extraction failed${plain}"
+                    echo -e "${red}SSL setup reported success but the domain could not be determined; the panel stays on plain HTTP.${plain}"
                     SSL_HOST="${server_ip}"
+                    SSL_SCHEME="http"
                 fi
             else
-                echo -e "${red}SSL certificate setup failed for domain mode.${plain}"
+                echo -e "${red}SSL certificate setup failed for domain mode; the panel stays on plain HTTP.${plain}"
                 SSL_HOST="${server_ip}"
+                SSL_SCHEME="http"
             fi
             ;;
         2)
@@ -1062,11 +1252,11 @@ prompt_and_setup_ssl() {
             # routing / multi-WAN the echo services can return a transit address.
             if [[ "$NONINTERACTIVE" != "1" ]]; then
                 local ip_confirm=""
-                read -rp "Is ${server_ip} the correct incoming public IPv4 address for this server? [Default y]: " ip_confirm
+                read_or_abort ip_confirm "Is ${server_ip} the correct incoming public IPv4 address for this server? [Default y]: " || return 1
                 if [[ -n "$ip_confirm" && "$ip_confirm" != "y" && "$ip_confirm" != "Y" ]]; then
                     server_ip=""
                     while [[ -z "$server_ip" ]]; do
-                        read -rp "Please enter your server's public IPv4 address: " server_ip
+                        read_or_abort server_ip "Please enter your server's public IPv4 address: " || return 1
                         server_ip="${server_ip// /}"
                         if [[ ! "$server_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
                             echo -e "${red}Invalid IPv4 address. Please try again.${plain}"
@@ -1078,7 +1268,7 @@ prompt_and_setup_ssl() {
 
             # Ask for optional IPv6
             local ipv6_addr=""
-            prompt_or_default ipv6_addr "Do you have an IPv6 address to include? (leave empty to skip): " "" XUI_SSL_IPV6
+            prompt_or_default ipv6_addr "Do you have an IPv6 address to include? (leave empty to skip): " "" XUI_SSL_IPV6 || return 1
             ipv6_addr="${ipv6_addr// /}" # Trim whitespace
 
             # Stop panel if running (port 80 needed)
@@ -1088,13 +1278,14 @@ prompt_and_setup_ssl() {
                 systemctl stop x-ui > /dev/null 2>&1
             fi
 
-            setup_ip_certificate "${server_ip}" "${ipv6_addr}"
-            if [ $? -eq 0 ]; then
+            if setup_ip_certificate "${server_ip}" "${ipv6_addr}"; then
                 SSL_HOST="${server_ip}"
+                SSL_SCHEME="https"
                 echo -e "${green}✓ Let's Encrypt IP certificate configured successfully${plain}"
             else
-                echo -e "${red}✗ IP certificate setup failed. Please check port 80 is open.${plain}"
+                echo -e "${red}✗ IP certificate setup failed (check port 80 is open); the panel stays on plain HTTP.${plain}"
                 SSL_HOST="${server_ip}"
+                SSL_SCHEME="http"
             fi
             ;;
         3)
@@ -1105,12 +1296,12 @@ prompt_and_setup_ssl() {
             local custom_domain=""
 
             # 3.1 Request Domain to compose Panel URL later
-            read -rp "Please enter domain name certificate issued for: " custom_domain
+            read_or_abort custom_domain "Please enter domain name certificate issued for: " || return 1
             custom_domain="${custom_domain// /}" # Remove spaces
 
             # 3.2 Loop for Certificate Path
             while true; do
-                read -rp "Input certificate path (keywords: .crt / fullchain): " custom_cert
+                read_or_abort custom_cert "Input certificate path (keywords: .crt / fullchain): " || return 1
                 # Strip quotes if present
                 custom_cert=$(echo "$custom_cert" | tr -d '"' | tr -d "'")
 
@@ -1127,7 +1318,7 @@ prompt_and_setup_ssl() {
 
             # 3.3 Loop for Private Key Path
             while true; do
-                read -rp "Input private key path (keywords: .key / privatekey): " custom_key
+                read_or_abort custom_key "Input private key path (keywords: .key / privatekey): " || return 1
                 # Strip quotes if present
                 custom_key=$(echo "$custom_key" | tr -d '"' | tr -d "'")
 
@@ -1143,7 +1334,12 @@ prompt_and_setup_ssl() {
             done
 
             # 3.4 Apply Settings via x-ui binary
-            ${xui_folder}/x-ui cert -webCert "$custom_cert" -webCertKey "$custom_key" > /dev/null 2>&1
+            if ! run_setting_checked cert -webCert "$custom_cert" -webCertKey "$custom_key"; then
+                echo -e "${red}✗ Applying the custom certificate failed; the panel stays on plain HTTP.${plain}"
+                SSL_HOST="${server_ip}"
+                SSL_SCHEME="http"
+                return 0
+            fi
 
             # Set SSL_HOST for composing Panel URL
             if [[ -n "$custom_domain" ]]; then
@@ -1151,6 +1347,7 @@ prompt_and_setup_ssl() {
             else
                 SSL_HOST="${server_ip}"
             fi
+            SSL_SCHEME="https"
 
             echo -e "${green}✓ Custom certificate paths applied.${plain}"
             echo -e "${yellow}Note: You are responsible for renewing these files externally.${plain}"
@@ -1174,10 +1371,13 @@ prompt_and_setup_ssl() {
                 # Cloud images must stay reachable on their public interface.
                 bind_local="n"
             else
-                read -rp "Bind the panel to 127.0.0.1 only? (recommended — forces SSH tunnel / reverse-proxy access) [y/N]: " bind_local
+                read_or_abort bind_local "Bind the panel to 127.0.0.1 only? (recommended — forces SSH tunnel / reverse-proxy access) [y/N]: " || return 1
             fi
             if [[ "$bind_local" == "y" || "$bind_local" == "Y" ]]; then
-                ${xui_folder}/x-ui setting -listenIP "127.0.0.1" > /dev/null 2>&1
+                if ! run_setting_checked setting -listenIP "127.0.0.1"; then
+                    echo -e "${red}✗ Binding the panel to 127.0.0.1 failed; it remains reachable on all interfaces over plain HTTP.${plain}"
+                    return 0
+                fi
                 SSL_HOST="127.0.0.1"
                 echo -e "${green}✓ Panel bound to 127.0.0.1 only. It is now unreachable from the public internet.${plain}"
                 echo ""
@@ -1217,7 +1417,12 @@ config_after_install() {
                 print path
             }'); then
         echo -e "${red}Unable to read webBasePath; leaving existing settings unchanged.${plain}" >&2
-        return 1
+        # Return 2 (not 1): settings were not read and nothing was
+        # changed, so the caller continues service setup with the
+        # existing settings instead of rolling back a working install.
+        # Other failures (a write that did not apply, default
+        # credentials still in place) return 1 and do roll back.
+        return 2
     fi
     existing_webBasePath=${existing_webBasePath#/}
     local existing_hasDefaultCredential=$(printf '%s\n' "$settings" | awk '/^hasDefaultCredential: / {print $2}')
@@ -1251,7 +1456,7 @@ config_after_install() {
         else
             echo -e "${yellow}Could not auto-detect server IP from any provider.${plain}"
             while [[ -z "$server_ip" ]]; do
-                read -rp "Please enter your server's public IPv4 address: " server_ip
+                read_or_abort server_ip "Please enter your server's public IPv4 address: " || return 1
                 server_ip="${server_ip// /}"
                 if [[ ! "$server_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
                     echo -e "${red}Invalid IPv4 address. Please try again.${plain}"
@@ -1282,7 +1487,7 @@ config_after_install() {
                     db_choice="1"
                 fi
             else
-                read -rp "Choose [1]: " db_choice
+                read_or_abort db_choice "Choose [1]: " || return 1
                 db_choice="${db_choice:-1}"
             fi
             if [[ "$db_choice" == "2" ]]; then
@@ -1325,16 +1530,16 @@ config_after_install() {
                         rm -f "${pg_cred_file}"
                         echo -e "${red}PostgreSQL installation failed in non-interactive mode; aborting.${plain}"
                         echo -e "${yellow}Set XUI_DB_DSN to use an existing server, or XUI_DB_TYPE=sqlite.${plain}"
-                        exit 1
+                        return 1
                     fi
                     echo ""
                     echo -e "  1) Install PostgreSQL locally and create a dedicated user/db (recommended)"
                     echo -e "  2) Use an existing PostgreSQL server (enter DSN)"
-                    read -rp "Choose [1]: " pg_mode
+                    read_or_abort pg_mode "Choose [1]: " || return 1
                     pg_mode="${pg_mode:-1}"
                     if [[ "$pg_mode" == "2" ]]; then
                         while [[ -z "$xui_dsn" ]]; do
-                            read -rp "Enter PostgreSQL DSN (postgres://user:pass@host:port/dbname?sslmode=disable): " xui_dsn
+                            read_or_abort xui_dsn "Enter PostgreSQL DSN (postgres://user:pass@host:port/dbname?sslmode=disable): " || return 1
                             xui_dsn="${xui_dsn// /}"
                         done
                         db_label="PostgreSQL (external)"
@@ -1363,13 +1568,13 @@ config_after_install() {
                             echo -e "  2) Enter an external DSN instead"
                             echo -e "  3) Abort install"
                             echo -e "  4) Fall back to SQLite"
-                            read -rp "Choose [1]: " pg_fail
+                            read_or_abort pg_fail "Choose [1]: " || return 1
                             pg_fail="${pg_fail:-1}"
                             case "$pg_fail" in
                                 2) pg_mode="2" ;;
                                 3)
                                     echo -e "${red}Install aborted.${plain}"
-                                    exit 1
+                                    return 1
                                     ;;
                                 4)
                                     db_choice="1"
@@ -1396,7 +1601,7 @@ EOF
                 fi
             fi
 
-            config_port=$(select_panel_port) || exit 1
+            config_port=$(select_panel_port) || return 1
 
             local settings_output settings_status=0
             settings_output=$("${xui_folder}/x-ui" setting -username "${config_username}" -password "${config_password}" -port "${config_port}" -webBasePath "${config_webBasePath}" 2>&1) || settings_status=$?
@@ -1408,7 +1613,7 @@ EOF
                 ! grep -Fxq 'Username and password updated successfully' <<< "$settings_output" ||
                 ! grep -Fxq 'Base URI path set successfully' <<< "$settings_output"; then
                 echo 'Failed to configure panel settings; installation aborted.' >&2
-                exit 1
+                return 1
             fi
 
             echo ""
@@ -1475,7 +1680,7 @@ EOF
             fi
 
             # Persist a machine-parseable credentials file for cloud-init / MOTD.
-            : "${SSL_SCHEME:=https}"
+            : "${SSL_SCHEME:=http}"
             : "${SSL_HOST:=${server_ip}}"
             local db_type_out="sqlite"
             [[ "$db_choice" == "2" ]] && db_type_out="postgres"
@@ -1484,7 +1689,10 @@ EOF
         else
             local config_webBasePath=$(gen_random_string 18)
             echo -e "${yellow}WebBasePath is missing or set to root. Generating a new one...${plain}"
-            ${xui_folder}/x-ui setting -webBasePath "${config_webBasePath}"
+            if ! run_setting_checked setting -webBasePath "${config_webBasePath}"; then
+                echo -e "${red}Failed to set the new WebBasePath; not printing a path that was not applied.${plain}"
+                return 1
+            fi
             echo -e "${green}New WebBasePath: ${config_webBasePath}${plain}"
 
             # If the panel is already installed but no certificate is configured, prompt for SSL now
@@ -1508,7 +1716,10 @@ EOF
             local config_password="${XUI_PASSWORD:-$(gen_random_string 10)}"
 
             echo -e "${yellow}Default credentials detected. Security update required...${plain}"
-            ${xui_folder}/x-ui setting -username "${config_username}" -password "${config_password}"
+            if ! run_setting_checked setting -username "${config_username}" -password "${config_password}"; then
+                echo -e "${red}Failed to replace the default credentials; the panel may still use them. Not printing credentials that were not applied.${plain}"
+                return 1
+            fi
             echo -e "Generated new random login credentials:"
             echo -e "###############################################"
             echo -e "${green}Username: ${config_username}${plain}"
@@ -1518,7 +1729,7 @@ EOF
             # Persist a machine-parseable credentials file for cloud-init / MOTD.
             local config_apiToken
             config_apiToken=$(${xui_folder}/x-ui setting -getApiToken | grep -Eo 'apiToken: .+' | awk '{print $2}')
-            : "${SSL_SCHEME:=https}"
+            : "${SSL_SCHEME:=http}"
             : "${SSL_HOST:=${server_ip}}"
             write_install_result "${config_username}" "${config_password}" "${existing_port}" \
                 "${existing_webBasePath}" "${SSL_SCHEME}" "${SSL_HOST}" "${config_apiToken}" "${XUI_DB_TYPE:-sqlite}"
@@ -1736,6 +1947,28 @@ EOF
     fi
     chmod 644 "$temp_file"
     mv -f "$temp_file" "$dropin" || { rm -f "$temp_file"; return 1; }
+    # Custom XUI_MAIN_FOLDER: the shipped unit hardcodes
+    # /usr/local/x-ui in WorkingDirectory/ExecStart, so without this
+    # drop-in a relocated install's service points at a folder that
+    # does not exist and never starts. Regenerated alongside the
+    # sandbox drop-in; removed again when back on the default folder.
+    local main_dropin="${dropin_dir}/15-xui-main-folder.conf"
+    if [[ "${main_folder}" != "/usr/local/x-ui" ]]; then
+        local main_temp="${main_dropin}.tmp.$$"
+        cat > "$main_temp" << EOF
+# Regenerated by install.sh/update.sh: XUI_MAIN_FOLDER is not the
+# default /usr/local/x-ui, so the unit must run from there.
+[Service]
+WorkingDirectory=${main_folder}
+ExecStart=
+ExecStart=${main_folder}/x-ui
+Environment=XUI_MAIN_FOLDER=${main_folder}
+EOF
+        chmod 644 "$main_temp"
+        mv -f "$main_temp" "$main_dropin" || { rm -f "$main_temp"; return 1; }
+    else
+        rm -f "$main_dropin"
+    fi
     if command -v systemctl > /dev/null 2>&1; then
         systemctl daemon-reload > /dev/null 2>&1 || true
     fi
@@ -1785,15 +2018,32 @@ _install_xui_service_unit() {
 # releases/latest redirect, which is not subject to the unauthenticated API's
 # 60 req/h-per-IP limit that trips shared CI/CGNAT addresses (the install then
 # fails with "Failed to fetch x-ui version"), and falls back to the API.
+# validate_xrpanel_tag <tag>: an installable XRPanel release tag is
+# vMAJOR.MINOR.PATCH-xrpanel at/above the rollback floor v3.11.24
+# (older releases have no verified update.sh/.sha256 asset set).
+# Every path that turns a tag into a download URL — explicit
+# argument AND resolved "latest" alike — must pass this; latest
+# previously skipped the floor check.
+validate_xrpanel_tag() {
+    local tag="$1" numeric min_version="3.11.24"
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-xrpanel$ ]] || return 1
+    numeric=${tag#v}
+    numeric=${numeric%-xrpanel}
+    [[ "$(printf '%s\n' "$min_version" "$numeric" | sort -V | head -n1)" == "$min_version" ]]
+}
+
 resolve_latest_tag() {
     local url tag
     url=$(curl -sSLI -o /dev/null -w '%{url_effective}' --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest" 2>/dev/null)
     tag=${url##*/tag/}
-    if [[ "$tag" != "$url" && -n "$tag" && "$tag" != "latest" ]]; then
-        echo "$tag"
-        return 0
+    if [[ "$tag" == "$url" || -z "$tag" || "$tag" == "latest" ]]; then
+        tag=$(curl -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
     fi
-    curl -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
+    if ! validate_xrpanel_tag "$tag"; then
+        echo -e "${red}Latest release tag '${tag:-<empty>}' is not an installable XRPanel release (want vX.Y.Z-xrpanel, at least v3.11.24-xrpanel); refusing to install from it.${plain}" >&2
+        return 1
+    fi
+    echo "$tag"
 }
 
 # A release tag becomes "latest" the moment it is published, but its assets
@@ -1859,14 +2109,116 @@ require_repo_files() {
     done
 }
 
+# check_disk_space <dir> <need_kb>: refuse an install that would run the
+# disk dry mid-extraction. Unknown free space does not block.
+check_disk_space() {
+    local dir="$1" need_kb="$2" avail_kb
+    avail_kb=$(df -Pk "${dir}" 2> /dev/null | awk 'NR == 2 {print $4}')
+    [[ "${avail_kb}" =~ ^[0-9]+$ ]] || return 0
+    if [[ "${avail_kb}" -lt "${need_kb}" ]]; then
+        echo -e "${red}Not enough free disk space in ${dir}: need at least $((need_kb / 1024)) MiB, have $((avail_kb / 1024)) MiB${plain}"
+        return 1
+    fi
+    return 0
+}
+
+# rollback_install restores the previous installation moved aside during
+# the swap and restarts it. No-op (with a message) on a fresh install.
+rollback_install() {
+    if [[ -z "${old_install_backup}" || ! -d "${old_install_backup}" ]]; then
+        echo -e "${red}No previous installation to roll back to; the new files are left in ${xui_folder} for inspection${plain}"
+        return 1
+    fi
+    echo -e "${yellow}Rolling back to the previous installation...${plain}"
+    if [[ $release == "alpine" ]]; then
+        rc-service x-ui stop > /dev/null 2>&1 || true
+    else
+        systemctl stop x-ui > /dev/null 2>&1 || true
+    fi
+    rm -rf "${xui_folder}"
+    if ! mv "${old_install_backup}" "${xui_folder}"; then
+        echo -e "${red}Rollback failed: previous installation is still at ${old_install_backup}${plain}"
+        return 1
+    fi
+    old_install_backup=""
+    if [[ $release == "alpine" ]]; then
+        rc-service x-ui start > /dev/null 2>&1 || true
+    else
+        systemctl start x-ui > /dev/null 2>&1 || true
+    fi
+    echo -e "${yellow}Previous installation restored and restarted${plain}"
+    return 0
+}
+
+
+# panel_http_probe: the panel must actually answer HTTP(S) on its
+# configured port/path, not merely have a live process.
+panel_http_probe() {
+    local settings port webpath cert scheme code
+    settings="$("${xui_folder}/x-ui" setting -show true 2> /dev/null)" || return 1
+    port=$(printf '%s\n' "${settings}" | awk '/^port: / {print $2}')
+    webpath=$(printf '%s\n' "${settings}" | awk '/^webBasePath:/ {sub(/^webBasePath: ?/, ""); print}')
+    [[ "${port}" =~ ^[0-9]+$ ]] || return 1
+    cert=$("${xui_folder}/x-ui" setting -getCert true 2> /dev/null | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
+    scheme="http"
+    [[ -n "${cert}" ]] && scheme="https"
+    code=$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "${scheme}://127.0.0.1:${port}${webpath:-/}" 2> /dev/null)
+    [[ -n "${code}" && "${code}" != "000" ]]
+}
+
+# health_check_after_install: the service must stay active across several
+# consecutive checks and the binary must report the installed version.
+# "systemctl start exited 0" alone also passes for a crash-looping panel.
+health_check_after_install() {
+    local expected_version="" actual_version="" attempt active_streak=0
+    expected_version="${tag_version#v}"
+    expected_version="${expected_version%%-*}"
+    for attempt in $(seq 1 30); do
+        actual_version=$("${xui_folder}/x-ui" -v 2> /dev/null | tr -d '[:space:]')
+        if [[ -n "${expected_version}" && -n "${actual_version}" && "${actual_version}" != "${expected_version}" ]]; then
+            echo -e "${red}Health check failed: expected panel version ${expected_version}, binary reports ${actual_version}${plain}"
+            return 1
+        fi
+        local active=1
+        if [[ $release == "alpine" ]]; then
+            rc-service x-ui status > /dev/null 2>&1 || active=0
+        else
+            systemctl is-active --quiet x-ui || active=0
+        fi
+        if [[ "${active}" -eq 1 && -n "${actual_version}" ]] && panel_http_probe; then
+            active_streak=$((active_streak + 1))
+            if [[ "${active_streak}" -ge 3 ]]; then
+                echo -e "${green}Health check passed: service stayed active, panel version ${actual_version}, HTTP probe OK${plain}"
+                return 0
+            fi
+        else
+            active_streak=0
+        fi
+        sleep 2
+    done
+    echo -e "${red}Health check failed: x-ui service is not staying active/serving (binary version: ${actual_version:-unknown})${plain}"
+    return 1
+}
+
 install_x-ui() {
-    cd ${xui_folder%/x-ui}/
+    # Track the archive from the start so a signal during the download
+    # does not leave a partial tarball behind.
+    install_archive_file="${xui_folder}-linux-$(arch).tar.gz"
+    # Parent of the (possibly custom) main folder; the old
+    # ${xui_folder%/x-ui} only worked when the folder was named x-ui.
+    mkdir -p "$(dirname "${xui_folder}")" || exit 1
+    cd "$(dirname "${xui_folder}")" || exit 1
+    check_disk_space "$(dirname "${xui_folder}")" 1048576 || { echo -e "${red}Insufficient disk space; existing installation untouched${plain}"; exit 1; }
 
     # Download resources
     if [ $# == 0 ]; then
         tag_version=$(resolve_latest_tag)
         if [[ ! -n "$tag_version" ]]; then
             echo -e "${red}Failed to fetch x-ui version, it may be due to GitHub API restrictions, please try it later${plain}"
+            exit 1
+        fi
+        if ! validate_xrpanel_tag "$tag_version"; then
+            echo -e "${red}Latest release tag '${tag_version}' is not an installable XRPanel release (want vX.Y.Z-xrpanel, at least v3.11.24-xrpanel); refusing to install from it.${plain}"
             exit 1
         fi
         echo -e "Got x-ui latest version: ${tag_version}, beginning the installation..."
@@ -1884,18 +2236,28 @@ install_x-ui() {
         verify_release_checksum "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz" "${xui_folder}-linux-$(arch).tar.gz"
     else
         tag_version=$1
-        # The rolling dev channel ships under a fixed, non-semver tag that is
-        # force-moved to the latest main commit on every push. Accept `dev` as a
-        # convenient alias and skip the numeric floor check for it.
-        if [[ "$tag_version" == "dev" || "$tag_version" == "dev-latest" ]]; then
-            tag_version="dev-latest"
-            echo -e "${yellow}Installing the rolling dev build (tag: dev-latest). This is a per-commit pre-release, not a stable version.${plain}"
-        else
+        # There is no dev channel: only versioned XRPanel releases.
+        if true; then
+            # Same tag contract as update.sh and the panel picker:
+            # 3.12.0 / v3.12.0 / v3.12.0-xrpanel all mean the XRPanel
+            # release tag; anything else is refused before it can
+            # reach a download URL. The floor matches the panel's
+            # rollback floor: at/below v3.11.23 there is no verified
+            # update.sh/.sha256 asset set to install from.
+            if [[ "$tag_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                tag_version="v${tag_version}-xrpanel"
+            elif [[ "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                tag_version="${tag_version}-xrpanel"
+            elif [[ ! "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-xrpanel$ ]]; then
+                echo -e "${red}Invalid version argument '${tag_version}'; use e.g. v3.12.0-xrpanel or 3.12.0. Exiting installation.${plain}"
+                exit 1
+            fi
             tag_version_numeric=${tag_version#v}
-            min_version="2.3.5"
+            tag_version_numeric=${tag_version_numeric%-xrpanel}
+            min_version="3.11.24"
 
             if [[ "$(printf '%s\n' "$min_version" "$tag_version_numeric" | sort -V | head -n1)" != "$min_version" ]]; then
-                echo -e "${red}Please use a newer version (at least v2.3.5). Exiting installation.${plain}"
+                echo -e "${red}Version ${tag_version} is below the minimum installable version v${min_version}-xrpanel (older releases have no verified update.sh asset). Exiting installation.${plain}"
                 exit 1
             fi
         fi
@@ -1915,12 +2277,9 @@ install_x-ui() {
         fi
         verify_release_checksum "${url}" "${xui_folder}-linux-$(arch).tar.gz"
     fi
-    # x-ui.sh, x-ui.rc and the unit files must come from the same release as
-    # the binary; only the rolling dev build tracks main.
+    # x-ui.sh, x-ui.rc and the unit files must come from the same
+    # release as the binary.
     local script_ref="${tag_version}"
-    if [[ "${tag_version}" == "dev-latest" ]]; then
-        script_ref="main"
-    fi
     # x-ui.sh ships inside the release tarball (same commit as the binary,
     # covered by the tarball checksum verified above); it is installed from
     # the extracted copy below, never downloaded separately from raw.
@@ -1930,107 +2289,105 @@ install_x-ui() {
         require_repo_files "${script_ref}" "x-ui.rc"
     fi
     local xui_script_temp="/usr/bin/x-ui-temp.$$"
-
-    # Stop x-ui service and remove old resources
-    local custom_bin_backup=""
-    if [[ -e ${xui_folder}/ ]]; then
-        if [[ $release == "alpine" ]]; then
-            rc-service x-ui stop
-        else
-            systemctl stop x-ui
-        fi
-        # Kill any leftover mtg (MTProto) sidecars. x-ui runs them outside its own
-        # lifecycle, so on Linux a stale one can survive the stop and keep holding
-        # an inbound port with an outdated secret, silently breaking new clients.
-        # The freshly installed panel respawns a clean mtg per inbound on start.
-        pkill -f 'mtg-linux-[^ ]* run ' > /dev/null 2>&1 || true
-        pkill -f 'tuic-server.*-c .*bin/tuic/tuic_[0-9]+\.json' > /dev/null 2>&1 || true
-
-        # bin/ is about to be wiped wholesale by the tar extraction below. The
-        # release only ships known assets (xray/mtg binaries, the bundled
-        # geoip*/geosite*.dat sets) -- anything else in bin/ was placed there
-        # by the admin (e.g. a hand-added custom geoip/geosite file referenced
-        # from a routing rule via "ext:<file>:<code>") and would otherwise be
-        # silently deleted on every update, breaking Xray at next start with
-        # "failed to open <file>: no such file or directory" for any routing
-        # rule that references it. Moved aside rather than copied: a rename
-        # on the same filesystem is atomic (no truncated file if disk space
-        # runs out mid-copy, unlike `cp`) and keeps the snapshot under
-        # /usr/local rather than a separate, possibly small/tmpfs $TMPDIR.
-        if [[ -d "${xui_folder}/bin" ]]; then
-            custom_bin_backup="${xui_folder%/x-ui}/x-ui-bin-backup.$$"
-            rm -rf "${custom_bin_backup}"
-            if ! mv "${xui_folder}/bin" "${custom_bin_backup}"; then
-                custom_bin_backup=""
-                echo -e "${yellow}Could not back up bin/ -- custom files there will not be preserved across this update${plain}"
-            fi
-        fi
-        # Sole cleanup path for the backup from here on -- covers both the
-        # two `exit 1`s below (extraction/binary-missing failures) and an
-        # interrupted update (Ctrl-C, signal) before the restore runs.
-        # Cleared once the restore below finishes normally.
-        trap '[[ -n "${custom_bin_backup}" ]] && rm -rf "${custom_bin_backup}"' EXIT INT TERM
-        rm ${xui_folder}/ -rf
+    local archive_file="${xui_folder}-linux-$(arch).tar.gz"
+    install_archive_file="${archive_file}"
+    local archive_kb
+    archive_kb=$(du -k "${archive_file}" 2> /dev/null | awk '{print $1}')
+    if [[ "${archive_kb}" =~ ^[0-9]+$ ]]; then
+        check_disk_space "$(dirname "${xui_folder}")" $((archive_kb * 4 + 262144)) || { rm -f "${archive_file}"; echo -e "${red}Insufficient disk space to install and keep the previous version for rollback; existing installation untouched${plain}"; exit 1; }
     fi
 
-    # Extract resources and set permissions
-    tar zxvf x-ui-linux-$(arch).tar.gz
-    if [[ $? -ne 0 ]]; then
-        rm x-ui-linux-$(arch).tar.gz -f
-        rm -f "${xui_script_temp}"
-        echo -e "${red}Failed to extract the x-ui release archive -- the previous installation has already been removed, so the panel will not start until this is fixed; try running the installer again${plain}"
+    # Extract and validate in a staging directory FIRST. The previous
+    # version is not stopped or touched until the new archive is proven
+    # to contain a runnable binary and a valid x-ui.sh, so a corrupt or
+    # truncated download cannot take a working panel down with it.
+    local staging_dir="${xui_folder}.new.$$"
+    install_staging_dir="${staging_dir}"
+    rm -rf "${staging_dir}"
+    mkdir -p "${staging_dir}" || { echo -e "${red}Could not create staging directory ${staging_dir}${plain}"; exit 1; }
+    if ! tar zxvf "${archive_file}" -C "${staging_dir}" > /dev/null; then
+        rm -rf "${staging_dir}" "${archive_file}"
+        echo -e "${red}Failed to extract the x-ui release archive; the existing installation has not been touched${plain}"
         exit 1
     fi
-    rm x-ui-linux-$(arch).tar.gz -f
-
-    cd x-ui
-    if [[ $? -ne 0 || ! -s x-ui ]]; then
-        rm -f "${xui_script_temp}"
-        echo -e "${red}Extracted x-ui archive is missing the x-ui binary -- the previous installation has already been removed, so the panel will not start until this is fixed; try running the installer again${plain}"
+    rm -f "${archive_file}"
+    if [[ ! -s "${staging_dir}/x-ui/x-ui" ]] || [[ ! -s "${staging_dir}/x-ui/x-ui.sh" ]] || ! bash -n "${staging_dir}/x-ui/x-ui.sh"; then
+        rm -rf "${staging_dir}"
+        echo -e "${red}Extracted x-ui archive is missing a valid x-ui binary or x-ui.sh; the existing installation has not been touched${plain}"
         exit 1
     fi
-    if [[ ! -s x-ui.sh ]] || ! bash -n x-ui.sh; then
-        rm -f "${xui_script_temp}"
-        echo -e "${red}Extracted x-ui archive is missing a valid x-ui.sh -- the previous installation has already been removed, so the panel will not start until this is fixed; try running the installer again${plain}"
+    chmod +x "${staging_dir}/x-ui/x-ui" "${staging_dir}/x-ui/x-ui.sh"
+    if ! "${staging_dir}/x-ui/x-ui" -v > /dev/null 2>&1; then
+        rm -rf "${staging_dir}"
+        echo -e "${red}Extracted x-ui binary does not run on this machine; the existing installation has not been touched${plain}"
         exit 1
     fi
-    chmod +x x-ui
-    chmod +x x-ui.sh
-
-    # Check the system's architecture and rename the file accordingly.
     # The panel binary maps GOARCH=arm to "arm32" (internal/xray/process.go),
     # so the Xray binary must be named xray-linux-arm32; mtg keeps plain "arm".
     if [[ $(arch) == "armv5" || $(arch) == "armv6" || $(arch) == "armv7" ]]; then
-        mv bin/xray-linux-$(arch) bin/xray-linux-arm32
-        chmod +x bin/xray-linux-arm32
-        if [[ -f bin/mtg-linux-$(arch) ]]; then
-            mv bin/mtg-linux-$(arch) bin/mtg-linux-arm
-            chmod +x bin/mtg-linux-arm
+        mv "${staging_dir}/x-ui/bin/xray-linux-$(arch)" "${staging_dir}/x-ui/bin/xray-linux-arm32"
+        chmod +x "${staging_dir}/x-ui/bin/xray-linux-arm32"
+        if [[ -f "${staging_dir}/x-ui/bin/mtg-linux-$(arch)" ]]; then
+            mv "${staging_dir}/x-ui/bin/mtg-linux-$(arch)" "${staging_dir}/x-ui/bin/mtg-linux-arm"
+            chmod +x "${staging_dir}/x-ui/bin/mtg-linux-arm"
         fi
     fi
-    chmod +x x-ui bin/xray-linux-$(arch)
-    if [[ -f bin/mtg-linux-arm ]]; then
-        chmod +x bin/mtg-linux-arm
-    elif [[ -f bin/mtg-linux-$(arch) ]]; then
-        chmod +x bin/mtg-linux-$(arch)
+    chmod +x "${staging_dir}/x-ui/bin/xray-linux-$(arch)" 2> /dev/null || true
+    if [[ -f "${staging_dir}/x-ui/bin/mtg-linux-arm" ]]; then
+        chmod +x "${staging_dir}/x-ui/bin/mtg-linux-arm"
+    elif [[ -f "${staging_dir}/x-ui/bin/mtg-linux-$(arch)" ]]; then
+        chmod +x "${staging_dir}/x-ui/bin/mtg-linux-$(arch)"
     fi
 
-    # Restore anything from the old bin/ that the fresh release doesn't ship
-    # (custom geoip/geosite files, or anything else an admin hand-placed
-    # there) -- never overwrites a same-named file the new release provides,
-    # so bundled assets (geoip.dat, geoip_RU.dat, ...) still get the fresh
-    # per-release copy. Runs after the arch-rename above so xray-linux-arm32/
-    # mtg-linux-arm already exist under their final names there and aren't
-    # mistaken for custom files needing a restore. Skips paths the panel
-    # itself regenerates at runtime (config.json, mtproto/*.toml -- see
-    # internal/xray/process.go, internal/mtproto/manager.go): those aren't
-    # admin-placed, and restoring a stale one only resurrects dead state (an
-    # orphaned mtg config for a since-deleted inbound) or the wrong
-    # directory permissions.
-    if [[ -n "${custom_bin_backup}" ]]; then
+    # Swap: stop the old service, move the old installation aside (kept
+    # until the new one passes its health check), move the staged one in.
+    old_install_backup=""
+    if [[ -e ${xui_folder}/ ]]; then
+        if [[ $release == "alpine" ]]; then
+            rc-service x-ui stop > /dev/null 2>&1 || true
+            if rc-service x-ui status > /dev/null 2>&1; then
+                rm -rf "${staging_dir}"
+                echo -e "${red}The old x-ui service is still running after stop; aborting with the existing installation untouched.${plain}"
+                exit 1
+            fi
+        else
+            systemctl stop x-ui > /dev/null 2>&1 || true
+            if systemctl is-active --quiet x-ui; then
+                rm -rf "${staging_dir}"
+                echo -e "${red}The old x-ui service is still running after stop; aborting with the existing installation untouched.${plain}"
+                exit 1
+            fi
+        fi
+        # Kill any leftover mtg (MTProto) sidecars; the freshly installed
+        # panel respawns a clean mtg per inbound on start.
+        pkill -f 'mtg-linux-[^ ]* run ' > /dev/null 2>&1 || true
+        pkill -f 'tuic-server.*-c .*bin/tuic/tuic_[0-9]+\.json' > /dev/null 2>&1 || true
+        old_install_backup="${xui_folder}.old.$$"
+        rm -rf "${old_install_backup}"
+        if ! mv "${xui_folder}" "${old_install_backup}"; then
+            rm -rf "${staging_dir}"
+            echo -e "${red}Could not move the existing installation aside; aborting with it still in place${plain}"
+            exit 1
+        fi
+    fi
+    if ! mv "${staging_dir}/x-ui" "${xui_folder}"; then
+        echo -e "${red}Could not move the new installation into place${plain}"
+        rollback_install
+        exit 1
+    fi
+    rmdir "${staging_dir}" 2> /dev/null || rm -rf "${staging_dir}"
+    cd "${xui_folder}" || { rollback_install; exit 1; }
+
+    # Restore anything from the old bin/ that the fresh release doesn't
+    # ship (custom geoip/geosite files an admin hand-placed) -- never
+    # overwrites a same-named file the new release provides, and skips
+    # paths the panel regenerates at runtime (config.json, mtproto/*.toml,
+    # tuic state). The old installation itself stays in
+    # ${old_install_backup} until the health check passes.
+    if [[ -n "${old_install_backup}" && -d "${old_install_backup}/bin" ]]; then
         local restored_custom_bin=()
         while IFS= read -r -d '' f; do
-            local rel="${f#"${custom_bin_backup}"/}"
+            local rel="${f#"${old_install_backup}/bin"/}"
             case "${rel}" in
                 config.json | mtproto | mtproto/* | tuic | tuic/* | tuic-server | tuic-server-*) continue ;;
             esac
@@ -2039,14 +2396,11 @@ install_x-ui() {
                 cp -a "${f}" "bin/${rel}"
                 restored_custom_bin+=("${rel}")
             fi
-        done < <(find "${custom_bin_backup}" \( -type f -o -type l \) -print0)
-        rm -rf "${custom_bin_backup}"
-        custom_bin_backup=""
+        done < <(find "${old_install_backup}/bin" \( -type f -o -type l \) -print0)
         if [[ ${#restored_custom_bin[@]} -gt 0 ]]; then
             echo -e "${green}Restored custom file(s) in bin/ not shipped by this release: ${restored_custom_bin[*]}${plain}"
         fi
     fi
-    trap - EXIT INT TERM
 
     rm -f bin/tuic-server bin/tuic-server-* > /dev/null 2>&1 || true
     rm -rf bin/tuic > /dev/null 2>&1 || true
@@ -2057,18 +2411,34 @@ install_x-ui() {
     if [[ $? -ne 0 ]]; then
         rm -f "${xui_script_temp}"
         echo -e "${red}Failed to install x-ui.sh${plain}"
-        exit 1
+        rollback_install; exit 1
     fi
     chmod +x /usr/bin/x-ui
     mkdir -p /var/log/x-ui
     config_after_install
+    config_status=$?
+    if [[ "${config_status}" -eq 2 ]]; then
+        # Settings could not be read and were left unchanged. Keep
+        # going: service setup below must still run so the panel
+        # comes up with its existing settings instead of rolling
+        # back a working install over an unreadable settings read.
+        echo -e "${yellow}Post-install configuration skipped; existing settings left unchanged, continuing service setup.${plain}"
+    elif [[ "${config_status}" -ne 0 ]]; then
+        # Any other post-swap configuration failure rolls back to the
+        # previous installation instead of leaving a half-configured
+        # new one running (or printing credentials never applied, or
+        # starting with default credentials still in place).
+        echo -e "${red}Post-install configuration failed; rolling back.${plain}"
+        rollback_install
+        exit 1
+    fi
 
     # config_after_install() runs SSL setup, which used to change the working
     # directory (acme.sh install did `cd ~`); the systemd unit install below
     # must run from the extracted x-ui folder, so return there explicitly.
     # The unit lookups below also use absolute paths as a second line of
     # defence, so a future cwd change cannot break the install again.
-    cd "${xui_folder}" || exit 1
+    cd "${xui_folder}" || { rollback_install; exit 1; }
 
     # Etckeeper compatibility
     if [ -d "/etc/.git" ]; then
@@ -2093,22 +2463,22 @@ install_x-ui() {
         if ! curl -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${script_ref}/x-ui.rc"; then
             rm -f "${xui_rc_temp}"
             echo -e "${red}Failed to download x-ui.rc from ${script_ref}${plain}"
-            exit 1
+            rollback_install; exit 1
         fi
         if [[ ! -s "${xui_rc_temp}" ]]; then
             rm -f "${xui_rc_temp}"
             echo -e "${red}Downloaded x-ui.rc is empty${plain}"
-            exit 1
+            rollback_install; exit 1
         fi
         mv -f "${xui_rc_temp}" /etc/init.d/x-ui
         if [[ $? -ne 0 ]]; then
             rm -f "${xui_rc_temp}"
             echo -e "${red}Failed to install x-ui.rc${plain}"
-            exit 1
+            rollback_install; exit 1
         fi
         chmod +x /etc/init.d/x-ui
-        rc-update add x-ui || { echo -e "${red}Failed to enable the x-ui service (rc-update add)${plain}"; exit 1; }
-        rc-service x-ui start || { echo -e "${red}Failed to start the x-ui service${plain}"; exit 1; }
+        rc-update add x-ui || { echo -e "${red}Failed to enable the x-ui service (rc-update add)${plain}"; rollback_install; exit 1; }
+        rc-service x-ui start || { echo -e "${red}Failed to start the x-ui service${plain}"; rollback_install; exit 1; }
     else
         # Install systemd service file. Lookups use absolute paths under
         # ${xui_folder} (the extracted tarball): relative paths broke when
@@ -2179,7 +2549,7 @@ install_x-ui() {
 
             if [ "$service_installed" = false ]; then
                 echo -e "${red}Failed to install x-ui.service from GitHub (${script_ref}) -- the release tarball did not ship one either${plain}"
-                exit 1
+                rollback_install; exit 1
             fi
         fi
 
@@ -2187,14 +2557,24 @@ install_x-ui() {
             echo -e "${green}Setting up systemd unit...${plain}"
             chown root:root ${xui_service}/x-ui.service > /dev/null 2>&1
             chmod 644 ${xui_service}/x-ui.service > /dev/null 2>&1
-            systemctl daemon-reload || { echo -e "${red}systemctl daemon-reload failed${plain}"; exit 1; }
-            systemctl enable x-ui || { echo -e "${red}Failed to enable the x-ui service${plain}"; exit 1; }
-            systemctl start x-ui || { echo -e "${red}Failed to start the x-ui service${plain}"; exit 1; }
+            systemctl daemon-reload || { echo -e "${red}systemctl daemon-reload failed${plain}"; rollback_install; exit 1; }
+            systemctl enable x-ui || { echo -e "${red}Failed to enable the x-ui service${plain}"; rollback_install; exit 1; }
+            systemctl start x-ui || { echo -e "${red}Failed to start the x-ui service${plain}"; rollback_install; exit 1; }
         else
             echo -e "${red}Failed to install x-ui.service file${plain}"
-            exit 1
+            rollback_install; exit 1
         fi
     fi
+
+    if ! health_check_after_install; then
+        rollback_install
+        exit 1
+    fi
+    if [[ -n "${old_install_backup}" && -d "${old_install_backup}" ]]; then
+        rm -rf "${old_install_backup}"
+        old_install_backup=""
+    fi
+    install_done=1
 
     # IP Limit relies on fail2ban; install + configure it now so the feature
     # works out of the box (no-op when XUI_ENABLE_FAIL2BAN=false). Never fatal.
@@ -2223,5 +2603,20 @@ install_x-ui() {
 }
 
 echo -e "${green}Running...${plain}"
-install_base
+validate_install_env
+load_xui_env
+acquire_maintenance_lock
+if ! install_base; then
+    # A failed package install used to be ignored and the install then
+    # failed later in confusing places (or silently skipped steps).
+    missing=""
+    for tool in curl tar sha256sum openssl; do
+        command -v "${tool}" > /dev/null 2>&1 || missing="${missing} ${tool}"
+    done
+    if [[ -n "${missing}" ]]; then
+        echo -e "${red}install_base failed and required tools are missing:${missing}. Fix the package manager and retry; the existing installation is untouched.${plain}" >&2
+        exit 1
+    fi
+    echo -e "${yellow}Warning: install_base reported failure but required tools are present; continuing.${plain}"
+fi
 install_x-ui $1
