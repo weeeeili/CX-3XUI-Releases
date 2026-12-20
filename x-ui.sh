@@ -406,7 +406,7 @@ replace_xui_script() {
 
 # The menu must match the installed panel, so update it from that release's
 # tag only -- never fall back to main, whose menu may not match this binary.
-# XRPanel tags look like v3.12.2-xrpanel while the binary reports 3.12.2,
+# XRPanel tags look like v3.13.0-xrpanel while the binary reports 3.13.0,
 # so probe the -xrpanel tag first, then the plain tag.
 installed_script_url() {
     local ver ref
@@ -473,7 +473,7 @@ update_menu() {
 }
 
 legacy_version() {
-    echo -n "Enter the panel version (like 3.12.2):"
+    echo -n "Enter the panel version (like 3.13.0):"
     if ! read -r tag_version; then
         echo "No input (EOF). Exiting." >&2
         exit 1
@@ -483,14 +483,14 @@ legacy_version() {
         echo "Panel version cannot be empty. Exiting."
         exit 1
     fi
-    # Accept 3.12.2, v3.12.2, 3.12.2-xrpanel or v3.12.2-xrpanel.
+    # Accept 3.13.0, v3.13.0, 3.13.0-xrpanel or v3.13.0-xrpanel.
     # Anything else (including other suffixes) is rejected outright --
     # the value ends up in a URL and a command argument, and is never
     # eval'd. The floor matches install.sh/update.sh and the panel
     # picker: at/below v3.11.23 there is no verified script asset.
     local version_input="${tag_version#v}"
     if [[ ! "$version_input" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-xrpanel)?$ ]]; then
-        LOGE "Invalid panel version: ${tag_version} (use e.g. 3.12.2 or v3.12.2-xrpanel)"
+        LOGE "Invalid panel version: ${tag_version} (use e.g. 3.13.0 or v3.13.0-xrpanel)"
         exit 1
     fi
     local version_numeric="${version_input%-xrpanel}"
