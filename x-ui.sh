@@ -7,9 +7,9 @@ yellow='\033[0;33m'
 plain='\033[0m'
 
 # Release source (override with env vars to point at another fork):
-#   XUI_REPO_OWNER is the GitHub username/org that owns the fork. The default
-#   below is a placeholder — replace it with the real username before
-#   publishing, or export XUI_REPO_OWNER=<username> when running the script.
+#   XUI_REPO_OWNER is the GitHub username/org that owns the fork's public
+#   releases repository; the default below is the real one. Export
+#   XUI_REPO_OWNER=<username> only to install from a different fork.
 #   x-ui.sh runs standalone as the `x-ui` command, so these defaults must
 #   work with no env set; they are substituted with the real username
 #   before publishing, exactly like install.sh.
@@ -42,8 +42,13 @@ is_port_in_use() {
     fi
     if command -v lsof > /dev/null 2>&1; then
         lsof -nP -iTCP:${port} -sTCP:LISTEN > /dev/null 2>&1 && return 0
+        return 1
     fi
-    return 1
+    # No socket tools: parse /proc/net/tcp{,6} (state 0A = LISTEN)
+    # instead of reporting every port free.
+    local hex_port
+    hex_port=$(printf '%04X' "${port}")
+    awk -v p=":${hex_port}$" '$2 ~ p && $4 == "0A" {found = 1} END {exit !found}' /proc/net/tcp /proc/net/tcp6 2> /dev/null
 }
 
 # Simple helpers for domain/IP validation
@@ -109,13 +114,23 @@ iplimit_log_path="${log_folder}/3xipl.log"
 iplimit_banned_log_path="${log_folder}/3xipl-banned.log"
 
 confirm() {
+    # EOF (closed stdin / piped input exhausted) is a NO, never the
+    # default: the old code treated it as empty input and auto-confirmed
+    # destructive actions like uninstall/update.
     if [[ $# -gt 1 ]]; then
-        echo && read -rp "$1 [Default $2]: " temp
+        echo
+        if ! read -rp "$1 [Default $2]: " temp; then
+            echo -e "${red}No input (EOF); treating as No.${plain}" >&2
+            return 1
+        fi
         if [[ "${temp}" == "" ]]; then
             temp=$2
         fi
     else
-        read -rp "$1 [y/n]: " temp
+        if ! read -rp "$1 [y/n]: " temp; then
+            echo -e "${red}No input (EOF); treating as No.${plain}" >&2
+            return 1
+        fi
     fi
     if [[ "${temp}" == "y" || "${temp}" == "Y" ]]; then
         return 0
@@ -134,7 +149,11 @@ confirm_restart() {
 }
 
 before_show_menu() {
-    echo && echo -n -e "${yellow}Press enter to return to the main menu: ${plain}" && read -r temp
+    echo && echo -n -e "${yellow}Press enter to return to the main menu: ${plain}"
+    if ! read -r temp; then
+        echo -e "${red}No input (EOF); exiting.${plain}" >&2
+        exit 1
+    fi
     show_menu
 }
 
@@ -174,8 +193,141 @@ download_and_run_script() {
     return ${rc}
 }
 
+# --- Verified release scripts -------------------------------------------
+# install/update/menu scripts are fetched as release assets of a specific
+# tag together with their .sha256 sidecar and verified before running.
+# The old flow downloaded them from the moving main branch with no
+# integrity check at all.
+# validate_xrpanel_tag <tag>: installable XRPanel release tags are
+# vMAJOR.MINOR.PATCH-xrpanel at/above the rollback floor v3.11.24
+# (older releases have no verified script assets). The resolved
+# "latest" tag becomes a download URL for scripts run as root, so
+# it is validated here, not trusted from the redirect/API.
+validate_xrpanel_tag() {
+    local tag="$1" numeric min_version="3.11.24"
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-xrpanel$ ]] || return 1
+    numeric=${tag#v}
+    numeric=${numeric%-xrpanel}
+    [[ "$(printf '%s\n' "$min_version" "$numeric" | sort -V | head -n1)" == "$min_version" ]]
+}
+
+resolve_latest_tag() {
+    local latest_url tag
+    latest_url=$(curl -sSLI -o /dev/null -w '%{url_effective}' --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest" 2> /dev/null)
+    tag=${latest_url##*/tag/}
+    if [[ "${tag}" == "${latest_url}" || -z "${tag}" || "${tag}" == "latest" ]]; then
+        tag=$(curl -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+    fi
+    if ! validate_xrpanel_tag "${tag}"; then
+        LOGE "Latest release tag '${tag:-<empty>}' is not an installable XRPanel release (want vX.Y.Z-xrpanel, at least v3.11.24-xrpanel); refusing to use it."
+        return 1
+    fi
+    printf '%s\n' "${tag}"
+}
+
+# download_verified_release_script <tag> <asset-name> <dest>
+download_verified_release_script() {
+    local tag="$1" asset="$2" dest="$3"
+    local base="https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${tag}"
+    if ! curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 15 --max-time 300 -o "${dest}" "${base}/${asset}"; then
+        LOGE "Failed to download ${asset} from release ${tag}."
+        return 1
+    fi
+    if ! curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 15 --max-time 120 -o "${dest}.sha256" "${base}/${asset}.sha256"; then
+        LOGE "No checksum published for ${asset} in release ${tag}; refusing to run an unverified script."
+        rm -f "${dest}" "${dest}.sha256"
+        return 1
+    fi
+    local expected actual
+    expected=$(awk 'NR == 1 {print $1}' "${dest}.sha256")
+    actual=$(sha256sum "${dest}" 2> /dev/null | awk '{print $1}')
+    rm -f "${dest}.sha256"
+    if [[ ! "${expected}" =~ ^[0-9a-f]{64}$ || "${expected}" != "${actual}" ]]; then
+        LOGE "Checksum mismatch for ${asset} (${tag}): expected ${expected:-<none>}, got ${actual:-<none>}; refusing to run it."
+        rm -f "${dest}"
+        return 1
+    fi
+    if [[ ! -s "${dest}" ]] || ! bash -n "${dest}"; then
+        LOGE "Downloaded ${asset} is empty or fails the syntax check; refusing to run it."
+        rm -f "${dest}"
+        return 1
+    fi
+    return 0
+}
+
+# run_release_script <tag> <asset-name> [args...]
+run_release_script() {
+    local tag="$1" asset="$2"
+    shift 2
+    local script_file rc
+    script_file="$(mktemp /tmp/x-ui-release-script.XXXXXX)" || return 1
+    if ! download_verified_release_script "${tag}" "${asset}" "${script_file}"; then
+        rm -f "${script_file}"
+        return 1
+    fi
+    # Run in the background + wait so a TERM/INT to this menu script is
+    # trapped immediately: it kills the child installer/updater (which
+    # then runs its own rollback trap) and removes the temp script,
+    # instead of orphaning the child and leaking the file. Without job
+    # control the child stays in our process group, so interactive
+    # prompts still read from the terminal.
+    bash "${script_file}" "$@" &
+    local child=$!
+    trap 'kill -TERM '"${child}"' > /dev/null 2>&1; rm -f "'"${script_file}"'"; exit 143' TERM
+    # (background children ignore SIGINT, so INT is forwarded as TERM)
+    trap 'kill -TERM '"${child}"' > /dev/null 2>&1; rm -f "'"${script_file}"'"; exit 130' INT
+    wait "${child}"
+    rc=$?
+    trap - TERM INT
+    rm -f "${script_file}"
+    return ${rc}
+}
+
+# run_setting_checked <args...>: panel setting/cert writes must exit 0
+# and print no error before the menu claims success / shows credentials.
+run_setting_checked() {
+    local output status=0
+    output=$("${xui_folder}/x-ui" "$@" 2>&1) || status=$?
+    printf '%s\n' "${output}"
+    if [[ "${status}" -ne 0 ]] || grep -qiE 'failed|error info' <<< "${output}"; then
+        return 1
+    fi
+    return 0
+}
+
+# acquire_maintenance_lock: same lock file the panel/install/update use.
+acquire_maintenance_lock() {
+    local lock_dir="${XUI_DB_FOLDER:-/etc/x-ui}"
+    mkdir -p "${lock_dir}" 2> /dev/null || true
+    exec 9> "${lock_dir}/.x-ui-maintenance.lock" || { LOGE "Cannot open the maintenance lock file in ${lock_dir}."; return 1; }
+    if command -v flock > /dev/null 2>&1; then
+        if ! flock -n 9; then
+            LOGE "Another maintenance operation (backup, import, install or update) is in progress; wait for it to finish and retry."
+            return 1
+        fi
+        return 0
+    fi
+    local lock_d="${lock_dir}/.x-ui-maintenance.lock.d" owner=""
+    if ! mkdir "${lock_d}" 2> /dev/null; then
+        owner="$(cat "${lock_d}/pid" 2> /dev/null)"
+        if [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2> /dev/null; then
+            rm -rf "${lock_d}"
+            mkdir "${lock_d}" 2> /dev/null || { LOGE "Another maintenance operation is in progress."; return 1; }
+        else
+            LOGE "Another maintenance operation (backup, import, install or update) is in progress; wait for it to finish and retry."
+            return 1
+        fi
+    fi
+    echo $$ > "${lock_d}/pid"
+    trap 'rm -rf "${XUI_DB_FOLDER:-/etc/x-ui}/.x-ui-maintenance.lock.d"' EXIT
+    return 0
+}
+
+
 install() {
-    if download_and_run_script "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/main/install.sh" bash; then
+    local tag
+    tag="$(resolve_latest_tag)" || { LOGE "Failed to resolve the latest release tag."; return 1; }
+    if run_release_script "${tag}" "install.sh" "${tag}"; then
         if [[ $# == 0 ]]; then
             start
         else
@@ -196,31 +348,15 @@ update() {
         fi
         return 0
     fi
-    if download_and_run_script "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/main/update.sh" bash; then
+    local tag
+    tag="$(resolve_latest_tag)" || { LOGE "Failed to resolve the latest release tag."; return 1; }
+    if run_release_script "${tag}" "update.sh" "${tag}"; then
         LOGI "Update is complete, Panel has automatically restarted "
-        before_show_menu
-    else
-        LOGE "Update failed; see the errors above. The previous version backup (if taken) is under the DB folder's backup/ directory."
-        return 1
-    fi
-}
-
-update_dev() {
-    confirm "This will update x-ui to the latest DEV commit (the rolling 'dev-latest' build, not a stable release). Your data is preserved. Continue?" "y"
-    if [[ $? != 0 ]]; then
-        LOGE "Cancelled"
         if [[ $# == 0 ]]; then
             before_show_menu
         fi
-        return 0
-    fi
-    # XUI_UPDATE_TAG tells update.sh to install the dev-latest pre-release
-    # instead of the latest stable tag.
-    if XUI_UPDATE_TAG="dev-latest" download_and_run_script "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/main/update.sh" bash; then
-        LOGI "Dev update is complete, Panel has automatically restarted "
-        before_show_menu
     else
-        LOGE "Dev update failed; see the errors above."
+        LOGE "Update failed; see the errors above. The previous version backup (if taken) is under the DB folder's backup/ directory."
         return 1
     fi
 }
@@ -270,7 +406,7 @@ replace_xui_script() {
 
 # The menu must match the installed panel, so update it from that release's
 # tag only -- never fall back to main, whose menu may not match this binary.
-# XRPanel tags look like v3.11.19-xrpanel while the binary reports 3.11.19,
+# XRPanel tags look like v3.12.0-xrpanel while the binary reports 3.12.0,
 # so probe the -xrpanel tag first, then the plain tag.
 installed_script_url() {
     local ver ref
@@ -289,6 +425,32 @@ installed_script_url() {
     return 1
 }
 
+# replace_xui_script_verified: menu script from the installed version's
+# release asset + sha256 sidecar (never raw main / unverified tag file).
+replace_xui_script_verified() {
+    local ver ref temp_file="/usr/bin/x-ui-temp.$$"
+    ver=$("${xui_folder}/x-ui" -v 2> /dev/null | tr -d '[:space:]')
+    if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        LOGE "Cannot determine the installed panel version (${ver:-unknown}); not updating the menu."
+        return 1
+    fi
+    rm -f "$temp_file"
+    for ref in "v${ver}-xrpanel" "v${ver}"; do
+        if download_verified_release_script "${ref}" "x-ui.sh" "$temp_file"; then
+            if mv -f "$temp_file" /usr/bin/x-ui; then
+                chmod +x /usr/bin/x-ui
+                return 0
+            fi
+            rm -f "$temp_file"
+            return 1
+        fi
+    done
+    LOGE "No verified x-ui.sh asset published for the installed version ${ver}; keeping the current menu script."
+    rm -f "$temp_file"
+    return 1
+}
+
+
 update_menu() {
     echo -e "${yellow}Updating Menu${plain}"
     confirm "This function will update the menu to the latest changes." "y"
@@ -300,9 +462,7 @@ update_menu() {
         return 0
     fi
 
-    local script_url
-    script_url="$(installed_script_url)" || return 1
-    if [[ -n "$script_url" ]] && replace_xui_script "$script_url" "false"; then
+    if replace_xui_script_verified; then
         chmod +x ${xui_folder}/x-ui.sh
         echo -e "${green}Update successful. The panel has automatically restarted.${plain}"
         exit 0
@@ -313,19 +473,29 @@ update_menu() {
 }
 
 legacy_version() {
-    echo -n "Enter the panel version (like 3.11.19):"
-    read -r tag_version
+    echo -n "Enter the panel version (like 3.12.0):"
+    if ! read -r tag_version; then
+        echo "No input (EOF). Exiting." >&2
+        exit 1
+    fi
 
     if [ -z "$tag_version" ]; then
         echo "Panel version cannot be empty. Exiting."
         exit 1
     fi
-    # Accept 3.11.19, v3.11.19, 3.11.19-xrpanel or v3.11.19-xrpanel.
-    # Anything else is rejected outright -- the value ends up in a URL and
-    # a command argument, and is never eval'd.
+    # Accept 3.12.0, v3.12.0, 3.12.0-xrpanel or v3.12.0-xrpanel.
+    # Anything else (including other suffixes) is rejected outright --
+    # the value ends up in a URL and a command argument, and is never
+    # eval'd. The floor matches install.sh/update.sh and the panel
+    # picker: at/below v3.11.23 there is no verified script asset.
     local version_input="${tag_version#v}"
-    if [[ ! "$version_input" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.]*)?$ ]]; then
-        LOGE "Invalid panel version: ${tag_version}"
+    if [[ ! "$version_input" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-xrpanel)?$ ]]; then
+        LOGE "Invalid panel version: ${tag_version} (use e.g. 3.12.0 or v3.12.0-xrpanel)"
+        exit 1
+    fi
+    local version_numeric="${version_input%-xrpanel}"
+    if [[ "$(printf '%s\n' "3.11.24" "$version_numeric" | sort -V | head -n1)" != "3.11.24" ]]; then
+        LOGE "Version ${tag_version} is below the minimum installable version v3.11.24-xrpanel; refusing."
         exit 1
     fi
     # Resolve the real release tag: XRPanel tags carry -xrpanel, older
@@ -338,17 +508,17 @@ legacy_version() {
         candidates=("v${version_input}-xrpanel" "v${version_input}")
     fi
     for ref in "${candidates[@]}"; do
-        if curl -fsIL -o /dev/null "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${ref}/install.sh"; then
+        if curl -fsIL -o /dev/null --retry 3 --connect-timeout 15 --max-time 60 "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${ref}/install.sh"; then
             resolved_ref="$ref"
             break
         fi
     done
     if [[ -z "$resolved_ref" ]]; then
-        LOGE "No install.sh found for version ${tag_version} (tried: ${candidates[*]})."
+        LOGE "No verified install.sh asset published for version ${tag_version} (tried: ${candidates[*]}). Versions predating script assets cannot be installed this way; refusing to fetch an unverified script."
         exit 1
     fi
     echo "Downloading and installing panel version ${resolved_ref}..."
-    if ! download_and_run_script "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${resolved_ref}/install.sh" bash "${resolved_ref}"; then
+    if ! run_release_script "${resolved_ref}" "install.sh" "${resolved_ref}"; then
         LOGE "Legacy install of ${resolved_ref} failed."
         exit 1
     fi
@@ -382,6 +552,7 @@ uninstall() {
         fi
         return 0
     fi
+    acquire_maintenance_lock || return 1
 
     if [[ $release == "alpine" ]]; then
         rc-service x-ui stop
@@ -408,9 +579,27 @@ uninstall() {
         panel_used_postgres="true"
     fi
 
+    # Kill sidecars the panel spawned outside its own lifecycle.
+    pkill -f 'mtg-linux-[^ ]* run ' > /dev/null 2>&1 || true
+    pkill -f 'tuic-server.*-c .*bin/tuic/tuic_[0-9]+\.json' > /dev/null 2>&1 || true
+    pkill -f "${xui_folder}/bin/xray" > /dev/null 2>&1 || true
+
     rm /etc/x-ui/ -rf
     rm ${xui_folder}/ -rf
     rm -f "$db_env_file"
+    # Residue the old uninstall left behind: logs, issued certificates
+    # (private keys!), acme.sh + its renewal cron, fail2ban jail.
+    rm -rf -- "${log_folder:-/var/log/x-ui}"
+    rm -rf -- /root/cert
+    if command -v crontab > /dev/null 2>&1; then
+        crontab -l 2> /dev/null | grep -v 'acme.sh' | crontab - 2> /dev/null || true
+    fi
+    rm -rf -- ~/.acme.sh
+    rm -f /etc/fail2ban/jail.d/x-ui.conf /etc/fail2ban/jail.d/3x-ipl.conf /etc/fail2ban/filter.d/3x-ipl.conf
+    if command -v fail2ban-client > /dev/null 2>&1; then
+        fail2ban-client reload > /dev/null 2>&1 || true
+    fi
+    rm -f /usr/bin/x-ui
 
     if [[ "$panel_used_postgres" == "true" ]] && postgresql_installed; then
         purge_postgresql
@@ -419,7 +608,7 @@ uninstall() {
     echo ""
     echo -e "Uninstalled Successfully.\n"
     echo "If you need to install this panel again, you can use below command:"
-    echo -e "${green}curl -fsSL https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/main/install.sh -o /tmp/xrpanel-install.sh && bash /tmp/xrpanel-install.sh${plain}"
+    echo -e "${green}Download install.sh + install.sh.sha256 from the latest release, verify the checksum, then run it.${plain}"
     echo ""
     # Trap the SIGTERM signal
     trap delete_script SIGTERM
@@ -442,9 +631,15 @@ reset_user() {
 
     read -rp "Do you want to disable currently configured two-factor authentication? (y/n): " twoFactorConfirm
     if [[ $twoFactorConfirm != "y" && $twoFactorConfirm != "Y" ]]; then
-        ${xui_folder}/x-ui setting -username "${config_account}" -password "${config_password}" > /dev/null 2>&1
+        if ! run_setting_checked setting -username "${config_account}" -password "${config_password}"; then
+            LOGE "Failed to reset the username/password; the old credentials are still in effect. Not printing credentials that were not applied."
+            return 1
+        fi
     else
-        ${xui_folder}/x-ui setting -username "${config_account}" -password "${config_password}" -resetTwoFactor=true > /dev/null 2>&1
+        if ! run_setting_checked setting -username "${config_account}" -password "${config_password}" -resetTwoFactor=true; then
+            LOGE "Failed to reset the username/password; the old credentials are still in effect. Not printing credentials that were not applied."
+            return 1
+        fi
         echo -e "Two factor authentication has been disabled."
     fi
 
@@ -577,7 +772,10 @@ reset_config() {
         fi
         return 0
     fi
-    ${xui_folder}/x-ui setting -reset
+    if ! run_setting_checked setting -reset; then
+        LOGE "Failed to reset panel settings; they are unchanged."
+        return 1
+    fi
     echo -e "All panel settings have been reset to default."
     restart
 }
@@ -689,7 +887,10 @@ set_port() {
         LOGD "Cancelled"
         before_show_menu
     else
-        ${xui_folder}/x-ui setting -port ${port}
+        if ! run_setting_checked setting -port "${port}"; then
+            LOGE "Failed to set the port; it is unchanged."
+            return 1
+        fi
         echo -e "The port is set, Please restart the panel now, and use the new port ${green}${port}${plain} to access web panel"
         confirm_restart
     fi
@@ -1041,7 +1242,7 @@ enable_bbr() {
 }
 
 update_shell() {
-    if replace_xui_script "$(installed_script_url)" "true"; then
+    if replace_xui_script_verified; then
         LOGI "Upgrade script succeeded, Please rerun the script"
         before_show_menu
     else
@@ -1052,7 +1253,13 @@ update_shell() {
 }
 
 xui_pid() {
-    ps -ef 2> /dev/null | grep -F "${xui_folder}/x-ui" | grep -v grep | awk 'NR==1 {print $1}'
+    # ps -ef columns: UID PID PPID... — the old awk printed $1 (the UID,
+    # usually 0), so Docker status/signals targeted the wrong process.
+    if command -v pgrep > /dev/null 2>&1; then
+        pgrep -f "^${xui_folder}/x-ui( |$)" 2> /dev/null | head -1
+        return
+    fi
+    ps -ef 2> /dev/null | awk -v exe="${xui_folder}/x-ui" '$8 == exe {print $2; exit}'
 }
 
 signal_xui() {
@@ -1247,19 +1454,19 @@ firewall_menu() {
             open_ports
             firewall_menu
             ;;
-        4)
+        3)
             delete_ports
             firewall_menu
             ;;
-        5)
+        4)
             ufw enable
             firewall_menu
             ;;
-        6)
+        5)
             ufw disable
             firewall_menu
             ;;
-        7)
+        6)
             ufw status verbose
             firewall_menu
             ;;
@@ -1534,7 +1741,7 @@ update_geo() {
         3)
             run_geo_update "runetfreedom datasets" update_geofiles "RU"
             ;;
-        4)
+        3)
             run_geo_update "geo files" update_all_geofiles
             ;;
         *)
@@ -1546,25 +1753,53 @@ update_geo() {
     before_show_menu
 }
 
+# acme.sh pinned to a release tag archive (same pin as install.sh);
+# auto-upgrade disabled so TLS-key-handling code cannot change itself.
+ACME_PINNED_VERSION="3.1.8"
 install_acme() {
-    # Check if acme.sh is already installed
-    if command -v ~/.acme.sh/acme.sh &> /dev/null; then
-        LOGI "acme.sh is already installed."
-        return 0
+    if [[ -x ~/.acme.sh/acme.sh ]]; then
+        local current
+        current="$(~/.acme.sh/acme.sh --version 2> /dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+        if [[ "${current}" == "${ACME_PINNED_VERSION}" ]]; then
+            LOGI "acme.sh ${ACME_PINNED_VERSION} is already installed."
+            return 0
+        fi
+        LOGI "acme.sh ${current:-unknown} found; installing pinned ${ACME_PINNED_VERSION}..."
     fi
-
-    LOGI "Installing acme.sh..."
-    cd ~ || return 1 # Ensure you can change to the home directory
-
-    if ! download_and_run_script "https://get.acme.sh" sh; then
-        LOGE "Installation of acme.sh failed."
+    LOGI "Installing acme.sh ${ACME_PINNED_VERSION} (pinned)..."
+    local tmp_dir archive
+    tmp_dir="$(mktemp -d)" || return 1
+    archive="${tmp_dir}/acme.tar.gz"
+    if ! curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 15 --max-time 300 -o "${archive}" "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${ACME_PINNED_VERSION}.tar.gz"; then
+        LOGE "Failed to download acme.sh ${ACME_PINNED_VERSION}."
+        rm -rf "${tmp_dir}"
         return 1
     fi
+    if ! tar -xzf "${archive}" -C "${tmp_dir}" > /dev/null 2>&1 || [[ ! -x "${tmp_dir}/acme.sh-${ACME_PINNED_VERSION}/acme.sh" ]]; then
+        LOGE "Downloaded acme.sh archive is invalid."
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
+    if ! (cd "${tmp_dir}/acme.sh-${ACME_PINNED_VERSION}" && ./acme.sh --install --no-cron --no-profile > /dev/null 2>&1); then
+        if ! (cd "${tmp_dir}/acme.sh-${ACME_PINNED_VERSION}" && ./acme.sh --install > /dev/null 2>&1); then
+            LOGE "Installation of acme.sh failed."
+            rm -rf "${tmp_dir}"
+            return 1
+        fi
+    fi
+    rm -rf "${tmp_dir}"
     if [[ ! -x ~/.acme.sh/acme.sh ]]; then
         LOGE "acme.sh installer ran but ~/.acme.sh/acme.sh is missing."
         return 1
     fi
-    LOGI "Installation of acme.sh succeeded."
+    local installed_version
+    installed_version="$(~/.acme.sh/acme.sh --version 2> /dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+    if [[ "${installed_version}" != "${ACME_PINNED_VERSION}" ]]; then
+        LOGE "acme.sh version mismatch: expected ${ACME_PINNED_VERSION}, got ${installed_version:-unknown}; refusing to use it."
+        return 1
+    fi
+    ~/.acme.sh/acme.sh --upgrade --auto-upgrade 0 > /dev/null 2>&1 || true
+    LOGI "Installation of acme.sh ${ACME_PINNED_VERSION} succeeded (auto-upgrade disabled)."
     return 0
 }
 
@@ -1644,7 +1879,7 @@ ssl_cert_issue_main() {
             fi
             ssl_cert_issue_main
             ;;
-        4)
+        3)
             local domains=$(find /root/cert/ -mindepth 1 -maxdepth 1 -type d -exec basename {} \; 2> /dev/null)
             if [ -z "$domains" ]; then
                 echo "No certificates found under /root/cert."
@@ -1675,7 +1910,7 @@ ssl_cert_issue_main() {
             fi
             ssl_cert_issue_main
             ;;
-        5)
+        4)
             echo -e "${green}\t1.${plain} Use a certificate from /root/cert"
             echo -e "${green}\t2.${plain} Enter custom certificate file paths (e.g. certbot, /etc/letsencrypt/...)"
             read -rp "Choose an option: " pathChoice
@@ -1683,7 +1918,7 @@ ssl_cert_issue_main() {
                 read -rp "Certificate file path (fullchain): " webCertFile
                 read -rp "Private key file path: " webKeyFile
                 if [[ -f "${webCertFile}" && -f "${webKeyFile}" ]]; then
-                    ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
+                    run_setting_checked cert -webCert "$webCertFile" -webCertKey "$webKeyFile" || { LOGE "Applying the certificate to the panel failed; it is NOT using HTTPS."; return 1; }
                     echo "Panel certificate paths set:"
                     echo "  - Certificate File: $webCertFile"
                     echo "  - Private Key File: $webKeyFile"
@@ -1707,7 +1942,7 @@ ssl_cert_issue_main() {
                     local webKeyFile="/root/cert/${domain}/privkey.pem"
 
                     if [[ -f "${webCertFile}" && -f "${webKeyFile}" ]]; then
-                        ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
+                        run_setting_checked cert -webCert "$webCertFile" -webCertKey "$webKeyFile" || { LOGE "Applying the certificate to the panel failed; it is NOT using HTTPS."; return 1; }
                         echo "Panel paths set for domain: $domain"
                         echo "  - Certificate File: $webCertFile"
                         echo "  - Private Key File: $webKeyFile"
@@ -1731,7 +1966,7 @@ ssl_cert_issue_main() {
             fi
             ssl_cert_issue_main
             ;;
-        6)
+        5)
             echo -e "${yellow}Let's Encrypt SSL Certificate for IP Address${plain}"
             echo -e "This will obtain a certificate for your server's IP using the shortlived profile."
             echo -e "${yellow}Certificate valid for ~6 days, auto-renews via acme.sh cron job.${plain}"
@@ -1935,7 +2170,7 @@ ssl_cert_issue_for_ip() {
     LOGI "Certificate files installed successfully"
 
     # enable auto-renew
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade > /dev/null 2>&1
+    ~/.acme.sh/acme.sh --upgrade --auto-upgrade 0 > /dev/null 2>&1 || true # pinned; never self-upgrade
     chmod 600 $certPath/privkey.pem 2> /dev/null
     chmod 644 $certPath/fullchain.pem 2> /dev/null
 
@@ -1946,7 +2181,7 @@ ssl_cert_issue_for_ip() {
     read -rp "Would you like to set this certificate for the panel? (y/n): " setPanel
     if [[ "$setPanel" == "y" || "$setPanel" == "Y" ]]; then
         if [[ -f "$webCertFile" && -f "$webKeyFile" ]]; then
-            ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
+            run_setting_checked cert -webCert "$webCertFile" -webCertKey "$webKeyFile" || { LOGE "Applying the certificate to the panel failed; it is NOT using HTTPS."; return 1; }
             LOGI "Panel paths set for IP: $server_ip"
             LOGI "  - Certificate File: $webCertFile"
             LOGI "  - Private Key File: $webKeyFile"
@@ -2146,7 +2381,7 @@ ssl_cert_issue() {
     fi
 
     # enable auto-renew
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade
+    ~/.acme.sh/acme.sh --upgrade --auto-upgrade 0 > /dev/null 2>&1 || true # pinned; never self-upgrade
     if [ $? -ne 0 ]; then
         LOGE "Auto renew failed, certificate details:"
         ls -lah cert/*
@@ -2167,7 +2402,7 @@ ssl_cert_issue() {
         local webKeyFile="/root/cert/${domain}/privkey.pem"
 
         if [[ -f "$webCertFile" && -f "$webKeyFile" ]]; then
-            ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
+            run_setting_checked cert -webCert "$webCertFile" -webCertKey "$webKeyFile" || { LOGE "Applying the certificate to the panel failed; it is NOT using HTTPS."; return 1; }
             LOGI "Panel paths set for domain: $domain"
             LOGI "  - Certificate File: $webCertFile"
             LOGI "  - Private Key File: $webKeyFile"
@@ -2298,7 +2533,7 @@ ssl_cert_issue_CF() {
         fi
 
         # Enable auto-update
-        ~/.acme.sh/acme.sh --upgrade --auto-upgrade
+        ~/.acme.sh/acme.sh --upgrade --auto-upgrade 0 > /dev/null 2>&1 || true # pinned; never self-upgrade
         if [ $? -ne 0 ]; then
             LOGE "Auto update setup failed, script exiting..."
             exit 1
@@ -2316,7 +2551,7 @@ ssl_cert_issue_CF() {
             local webKeyFile="${certPath}/privkey.pem"
 
             if [[ -f "$webCertFile" && -f "$webKeyFile" ]]; then
-                ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
+                run_setting_checked cert -webCert "$webCertFile" -webCertKey "$webKeyFile" || { LOGE "Applying the certificate to the panel failed; it is NOT using HTTPS."; return 1; }
                 LOGI "Panel paths set for domain: $CF_Domain"
                 LOGI "  - Certificate File: $webCertFile"
                 LOGI "  - Private Key File: $webKeyFile"
@@ -2446,11 +2681,11 @@ iplimit_main() {
             fi
             iplimit_main
             ;;
-        4)
+        3)
             show_banlog
             iplimit_main
             ;;
-        5)
+        4)
             read -rp "Enter the IP address you want to ban: " ban_ip
             ip_validation
             if [[ $ban_ip =~ $ipv4_regex || $ban_ip =~ $ipv6_regex ]]; then
@@ -2461,7 +2696,7 @@ iplimit_main() {
             fi
             iplimit_main
             ;;
-        6)
+        5)
             read -rp "Enter the IP address you want to unban: " unban_ip
             ip_validation
             if [[ $unban_ip =~ $ipv4_regex || $unban_ip =~ $ipv6_regex ]]; then
@@ -2472,15 +2707,15 @@ iplimit_main() {
             fi
             iplimit_main
             ;;
-        7)
+        6)
             tail -f /var/log/fail2ban.log
             iplimit_main
             ;;
-        8)
+        7)
             service fail2ban status
             iplimit_main
             ;;
-        9)
+        8)
             if [[ $release == "alpine" ]]; then
                 rc-service fail2ban restart
             else
@@ -2488,7 +2723,7 @@ iplimit_main() {
             fi
             iplimit_main
             ;;
-        10)
+        9)
             remove_iplimit
             iplimit_main
             ;;
@@ -2912,7 +3147,10 @@ SSH_port_forwarding() {
                 config_listenIP="127.0.0.1"
                 [[ "$listen_choice" == "2" ]] && read -rp "Enter custom IP to listen on: " config_listenIP
 
-                ${xui_folder}/x-ui setting -listenIP "${config_listenIP}" > /dev/null 2>&1
+                if ! run_setting_checked setting -listenIP "${config_listenIP}"; then
+                    LOGE "Failed to set the listen IP; it is unchanged."
+                    return 1
+                fi
                 echo -e "${green}listen IP has been set to ${config_listenIP}.${plain}"
                 echo -e "\n${green}SSH Port Forwarding Configuration:${plain}"
                 echo -e "Standard SSH command:"
@@ -2928,7 +3166,10 @@ SSH_port_forwarding() {
             fi
             ;;
         2)
-            ${xui_folder}/x-ui setting -listenIP 0.0.0.0 > /dev/null 2>&1
+            if ! run_setting_checked setting -listenIP 0.0.0.0; then
+                LOGE "Failed to clear the listen IP; it is unchanged."
+                return 1
+            fi
             echo -e "${green}Listen IP has been cleared.${plain}"
             restart
             ;;
@@ -3571,31 +3812,31 @@ postgresql_menu() {
             postgresql_status
             postgresql_menu
             ;;
-        4)
+        3)
             postgresql_start
             postgresql_menu
             ;;
-        5)
+        4)
             postgresql_stop
             postgresql_menu
             ;;
-        6)
+        5)
             postgresql_restart
             postgresql_menu
             ;;
-        7)
+        6)
             postgresql_enable
             postgresql_menu
             ;;
-        8)
+        7)
             postgresql_log
             postgresql_menu
             ;;
-        9)
+        8)
             migrate_db_prompt
             postgresql_menu
             ;;
-        10)
+        9)
             read -rp "Required PostgreSQL major version (empty = any): " pg_client_ver
             pg_upgrade_client "$pg_client_ver"
             postgresql_menu
@@ -3716,7 +3957,6 @@ show_usage() {
 │  ${blue}x-ui log${plain}                   - Check logs                       │
 │  ${blue}x-ui banlog${plain}                - Check Fail2ban ban logs          │
 │  ${blue}x-ui update${plain}                - Update                           │
-│  ${blue}x-ui update-dev${plain}            - Update to Dev channel (latest)   │
 │  ${blue}x-ui update-all-geofiles${plain}   - Update all geo files             │
 │  ${blue}x-ui migrateDB [file]${plain}      - Convert .db <-> .dump (SQLite)   │
 │  ${blue}x-ui pgclient [ver]${plain}        - Upgrade pg_dump/pg_restore tools │
@@ -3734,41 +3974,40 @@ show_menu() {
 │────────────────────────────────────────────────│
 │  ${green}1.${plain} Install                                   │
 │  ${green}2.${plain} Update                                    │
-│  ${green}3.${plain} Update to Dev Channel (latest commit)     │
-│  ${green}4.${plain} Update Menu                               │
-│  ${green}5.${plain} Legacy Version                            │
-│  ${green}6.${plain} Uninstall                                 │
+│  ${green}3.${plain} Update Menu                               │
+│  ${green}4.${plain} Legacy Version                            │
+│  ${green}5.${plain} Uninstall                                 │
 │────────────────────────────────────────────────│
-│  ${green}7.${plain} Reset Username & Password                 │
-│  ${green}8.${plain} Reset Web Base Path                       │
-│  ${green}9.${plain} Reset Settings                            │
-│  ${green}10.${plain} Change Port                              │
-│  ${green}11.${plain} View Current Settings                    │
+│  ${green}6.${plain} Reset Username & Password                 │
+│  ${green}7.${plain} Reset Web Base Path                       │
+│  ${green}8.${plain} Reset Settings                            │
+│  ${green}9.${plain} Change Port                              │
+│  ${green}10.${plain} View Current Settings                    │
 │────────────────────────────────────────────────│
-│  ${green}12.${plain} Start                                    │
-│  ${green}13.${plain} Stop                                     │
-│  ${green}14.${plain} Restart                                  │
-|  ${green}15.${plain} Restart Xray                             │
-│  ${green}16.${plain} Check Status                             │
-│  ${green}17.${plain} Logs Management                          │
+│  ${green}11.${plain} Start                                    │
+│  ${green}12.${plain} Stop                                     │
+│  ${green}13.${plain} Restart                                  │
+|  ${green}14.${plain} Restart Xray                             │
+│  ${green}15.${plain} Check Status                             │
+│  ${green}16.${plain} Logs Management                          │
 │────────────────────────────────────────────────│
-│  ${green}18.${plain} Enable Autostart                         │
-│  ${green}19.${plain} Disable Autostart                        │
+│  ${green}17.${plain} Enable Autostart                         │
+│  ${green}18.${plain} Disable Autostart                        │
 │────────────────────────────────────────────────│
-│  ${green}20.${plain} SSL Certificate Management               │
-│  ${green}21.${plain} Cloudflare SSL Certificate               │
-│  ${green}22.${plain} IP Limit Management                      │
-│  ${green}23.${plain} Firewall Management                      │
-│  ${green}24.${plain} SSH Port Forwarding Management           │
-│  ${green}25.${plain} PostgreSQL Management                    │
+│  ${green}19.${plain} SSL Certificate Management               │
+│  ${green}20.${plain} Cloudflare SSL Certificate               │
+│  ${green}21.${plain} IP Limit Management                      │
+│  ${green}22.${plain} Firewall Management                      │
+│  ${green}23.${plain} SSH Port Forwarding Management           │
+│  ${green}24.${plain} PostgreSQL Management                    │
 │────────────────────────────────────────────────│
-│  ${green}26.${plain} Enable BBR                               │
-│  ${green}27.${plain} Update Geo Files                         │
-│  ${green}28.${plain} Speedtest by Ookla                       │
+│  ${green}25.${plain} Enable BBR                               │
+│  ${green}26.${plain} Update Geo Files                         │
+│  ${green}27.${plain} Speedtest by Ookla                       │
 ╚────────────────────────────────────────────────╝
 "
     show_status
-    echo && read -rp "Please enter your selection [0-28]: " num
+    echo && read -rp "Please enter your selection [0-27]: " num
 
     case "${num}" in
         0)
@@ -3781,85 +4020,82 @@ show_menu() {
             check_install && update
             ;;
         3)
-            check_install && update_dev
-            ;;
-        4)
             check_install && update_menu
             ;;
-        5)
+        4)
             check_install && legacy_version
             ;;
-        6)
+        5)
             check_install && uninstall
             ;;
-        7)
+        6)
             check_install && reset_user
             ;;
-        8)
+        7)
             check_install && reset_webbasepath
             ;;
-        9)
+        8)
             check_install && reset_config
             ;;
-        10)
+        9)
             check_install && set_port
             ;;
-        11)
+        10)
             check_install && check_config
             ;;
-        12)
+        11)
             check_install && start
             ;;
-        13)
+        12)
             check_install && stop
             ;;
-        14)
+        13)
             check_install && restart
             ;;
-        15)
+        14)
             check_install && restart_xray
             ;;
-        16)
+        15)
             check_install && status
             ;;
-        17)
+        16)
             check_install && show_log
             ;;
-        18)
+        17)
             check_install && enable
             ;;
-        19)
+        18)
             check_install && disable
             ;;
-        20)
+        19)
             ssl_cert_issue_main
             ;;
-        21)
+        20)
             ssl_cert_issue_CF
             ;;
-        22)
+        21)
             iplimit_main
             ;;
-        23)
+        22)
             firewall_menu
             ;;
-        24)
+        23)
             SSH_port_forwarding
             ;;
-        25)
+        24)
             postgresql_menu
             ;;
-        26)
+        25)
             bbr_menu
             ;;
-        27)
+        26)
             update_geo
             ;;
-        28)
+        27)
             run_speedtest
             ;;
         *)
-            LOGE "Please enter the correct number [0-28]"
+            LOGE "Please enter the correct number [0-27]"
             ;;
     esac
 }
@@ -3902,9 +4138,6 @@ if [[ $# -gt 0 ]]; then
         "update")
             check_install 0 && update 0
             ;;
-        "update-dev")
-            check_install 0 && update_dev 0
-            ;;
         "legacy")
             check_install 0 && legacy_version 0
             ;;
@@ -3926,7 +4159,10 @@ if [[ $# -gt 0 ]]; then
         "pgclient")
             pg_upgrade_client "$2"
             ;;
-        *) show_usage ;;
+        *)
+            show_usage
+            exit 2
+            ;;
     esac
 else
     show_menu
