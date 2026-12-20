@@ -7,14 +7,18 @@ yellow='\033[0;33m'
 plain='\033[0m'
 
 # Release source (override with env vars to point at another fork):
-#   XUI_REPO_OWNER is the GitHub username/org that owns the fork. The default
-#   below is a placeholder — replace it with the real username before
-#   publishing, or export XUI_REPO_OWNER=<username> when running the script.
+#   XUI_REPO_OWNER is the GitHub username/org that owns the fork's public
+#   releases repository; the default below is the real one. Export
+#   XUI_REPO_OWNER=<username> only to install from a different fork.
 XUI_REPO_OWNER="${XUI_REPO_OWNER:=weeeeili}"
 XUI_REPO_NAME="${XUI_REPO_NAME:=CX-3XUI-Releases}"
 
 xui_folder="${XUI_MAIN_FOLDER:=/usr/local/x-ui}"
 xui_service="${XUI_SERVICE:=/etc/systemd/system}"
+# Overridable only so the rollback path can be exercised against a fake
+# installation tree in tests; production defaults are unchanged.
+xui_bin_path="${XUI_BIN_PATH:-/usr/bin/x-ui}"
+xui_initd_path="${XUI_INITD_PATH:-/etc/init.d/x-ui}"
 
 # Don't edit this config
 b_source="${BASH_SOURCE[0]}"
@@ -69,8 +73,26 @@ _report_update_exit() {
     fi
 }
 trap _report_update_exit EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
+# TERM/INT after the service was stopped must roll back, not just exit:
+# exiting there left a half-swapped installation with the panel down.
+# Before the stop point (download/verify) a plain exit is safe because
+# nothing has been touched yet. Power loss cannot trap; the update
+# journal + staging swap + next-run recovery cover that window.
+_update_interrupted() {
+    local code="$1"
+    trap - TERM INT
+    # No orphaned children (curl/systemctl helpers) after we exit.
+    local child
+    for child in $(jobs -p); do
+        kill "${child}" > /dev/null 2>&1 || true
+    done
+    if [[ -n "${update_backup_dir:-}" && -d "${update_backup_dir:-}" && "${update_stage:-download}" != "download" && "${update_stage:-}" != "done" ]]; then
+        fail_with_rollback "Update interrupted by signal ${code}; rolling back."
+    fi
+    exit "${code}"
+}
+trap '_update_interrupted 143' TERM
+trap '_update_interrupted 130' INT
 
 # check root
 [[ $EUID -ne 0 ]] && _fail "FATAL ERROR: Please run this script with root privilege."
@@ -105,11 +127,12 @@ arch() {
         armv6* | armv6) echo 'armv6' ;;
         armv5* | armv5) echo 'armv5' ;;
         s390x) echo 's390x' ;;
-        *) echo -e "${red}Unsupported CPU architecture!${plain}" && rm -f "${cur_dir}/${script_name}" > /dev/null 2>&1 && exit 2 ;;
+        *) echo -e "${red}Unsupported CPU architecture: $(uname -m)${plain}" >&2; return 1 ;;
     esac
 }
 
-echo "Arch: $(arch)"
+arch_value="$(arch)" || _fail "ERROR: Unsupported CPU architecture: $(uname -m)"
+echo "Arch: ${arch_value}"
 
 gen_random_string() {
     local length="$1"
@@ -119,6 +142,10 @@ gen_random_string() {
 }
 
 xui_env_file_path() {
+    if [[ -n "${XUI_ENV_FILE:-}" ]]; then
+        echo "${XUI_ENV_FILE}"
+        return 0
+    fi
     case "${release}" in
         ubuntu | debian | armbian)
             echo "/etc/default/x-ui"
@@ -143,33 +170,99 @@ load_xui_env() {
     fi
 }
 
+# Unified maintenance lock: backup/import/panel-update in the Go panel
+# and install/update/uninstall here all flock the same file beside the
+# database, so they can never overlap. The panel launches update.sh
+# while holding the lock and sets XUI_MAINT_LOCK_WAIT so this script
+# waits for the panel to release after launch; a manual run fails fast.
+acquire_maintenance_lock() {
+    local lock_dir="${XUI_DB_FOLDER:-/etc/x-ui}"
+    local wait_s="${XUI_MAINT_LOCK_WAIT:-0}"
+    [[ "${wait_s}" =~ ^[0-9]+$ ]] || wait_s=0
+    mkdir -p "${lock_dir}" 2> /dev/null || true
+    exec 9> "${lock_dir}/.x-ui-maintenance.lock" || _fail "ERROR: Cannot open the maintenance lock file in ${lock_dir}."
+    if command -v flock > /dev/null 2>&1; then
+        if ! flock -w "${wait_s}" 9; then
+            _fail "ERROR: Another maintenance operation (backup, import, install or update) is in progress; wait for it to finish and retry."
+        fi
+        return 0
+    fi
+    # Fallback without flock: atomic mkdir lock with owner PID + stale
+    # detection (a dead owner's lock is reclaimed).
+    local lock_d="${lock_dir}/.x-ui-maintenance.lock.d" waited=0 owner=""
+    while ! mkdir "${lock_d}" 2> /dev/null; do
+        owner="$(cat "${lock_d}/pid" 2> /dev/null)"
+        if [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2> /dev/null; then
+            rm -rf "${lock_d}"
+            continue
+        fi
+        if [[ "${waited}" -ge "${wait_s}" ]]; then
+            _fail "ERROR: Another maintenance operation (backup, import, install or update) is in progress; wait for it to finish and retry."
+        fi
+        sleep 1; waited=$((waited + 1))
+    done
+    echo $$ > "${lock_d}/pid"
+    trap 'rm -rf "'"${lock_d}"'"; _report_update_exit' EXIT
+}
+
+# Update journal: records stage + backup dir before the swap so a power
+# loss mid-update is detected and rolled back on the next run instead of
+# leaving a half-swapped folder nobody knows the state of.
+update_journal_file() {
+    echo "${XUI_DB_FOLDER:-/etc/x-ui}/update-journal.env"
+}
+
+write_update_journal() {
+    local journal
+    journal="$(update_journal_file)"
+    mkdir -p "$(dirname "${journal}")" 2> /dev/null || true
+    {
+        printf 'stage=%s\n' "${update_stage:-download}"
+        printf 'backup_dir=%s\n' "${update_backup_dir:-}"
+        printf 'target=%s\n' "${tag_version:-}"
+        printf 'main_folder=%s\n' "${xui_folder}"
+    } > "${journal}.tmp.$$" 2> /dev/null && chmod 600 "${journal}.tmp.$$" && mv -f "${journal}.tmp.$$" "${journal}"
+}
+
+clear_update_journal() {
+    rm -f "$(update_journal_file)"
+}
+
+journal_value() {
+    local key="$1" journal
+    journal="$(update_journal_file)"
+    [[ -r "${journal}" ]] || return 0
+    grep -E "^${key}=" "${journal}" 2> /dev/null | tail -n 1 | cut -d= -f2-
+}
+
+
 install_base() {
     echo -e "${green}Updating and install dependency packages...${plain}"
     case "${release}" in
         ubuntu | debian | armbian)
-            apt-get update > /dev/null 2>&1 && apt-get install -y -q cron curl tar tzdata socat openssl > /dev/null 2>&1
+            apt-get update > /dev/null 2>&1 && apt-get install -y -q cron curl tar tzdata socat openssl util-linux coreutils iproute2 > /dev/null 2>&1
             ;;
         fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol)
-            dnf makecache -y > /dev/null 2>&1 && dnf install -y -q cronie curl tar tzdata socat openssl > /dev/null 2>&1
+            dnf makecache -y > /dev/null 2>&1 && dnf install -y -q cronie curl tar tzdata socat openssl util-linux coreutils iproute > /dev/null 2>&1
             ;;
         centos)
             if [[ "${VERSION_ID}" =~ ^7 ]]; then
-                yum makecache -y > /dev/null 2>&1 && yum install -y -q cronie curl tar tzdata socat openssl > /dev/null 2>&1
+                yum makecache -y > /dev/null 2>&1 && yum install -y -q cronie curl tar tzdata socat openssl util-linux coreutils iproute > /dev/null 2>&1
             else
-                dnf makecache -y > /dev/null 2>&1 && dnf install -y -q cronie curl tar tzdata socat openssl > /dev/null 2>&1
+                dnf makecache -y > /dev/null 2>&1 && dnf install -y -q cronie curl tar tzdata socat openssl util-linux coreutils iproute > /dev/null 2>&1
             fi
             ;;
         arch | manjaro | parch)
-            pacman -Sy --noconfirm cronie curl tar tzdata socat openssl > /dev/null 2>&1
+            pacman -Sy --noconfirm cronie curl tar tzdata socat openssl util-linux coreutils iproute2 > /dev/null 2>&1
             ;;
         opensuse-tumbleweed | opensuse-leap)
             zypper refresh > /dev/null 2>&1 && zypper -q install -y cron curl tar timezone socat openssl > /dev/null 2>&1
             ;;
         alpine)
-            apk update > /dev/null 2>&1 && apk add dcron curl tar tzdata socat openssl > /dev/null 2>&1
+            apk update > /dev/null 2>&1 && apk add dcron curl tar tzdata socat openssl util-linux coreutils iproute2 > /dev/null 2>&1
             ;;
         *)
-            apt-get update > /dev/null 2>&1 && apt install -y -q cron curl tar tzdata socat openssl > /dev/null 2>&1
+            apt-get update > /dev/null 2>&1 && apt install -y -q cron curl tar tzdata socat openssl util-linux coreutils iproute2 > /dev/null 2>&1
             ;;
     esac
 }
@@ -286,20 +379,20 @@ setup_fail2ban() {
         return 0
     fi
 
-    if [[ ! -x /usr/bin/x-ui ]]; then
+    if [[ ! -x "${xui_bin_path}" ]]; then
         echo -e "${yellow}x-ui CLI not found; skipping Fail2ban auto-setup.${plain}"
         return 0
     fi
 
     # Scripts older than v3.4.0 have no setup-fail2ban and exit 0 from the
     # usage banner, which would read as success here.
-    if ! grep -q '"setup-fail2ban")' /usr/bin/x-ui; then
+    if ! grep -q '"setup-fail2ban")' "${xui_bin_path}"; then
         echo -e "${yellow}This x-ui.sh predates 'x-ui setup-fail2ban'; skipping Fail2ban auto-setup.${plain}"
         return 0
     fi
 
     echo -e "${green}Setting up Fail2ban for the IP Limit feature...${plain}"
-    if /usr/bin/x-ui setup-fail2ban; then
+    if "${xui_bin_path}" setup-fail2ban; then
         echo -e "${green}Fail2ban setup complete.${plain}"
     else
         echo -e "${yellow}Fail2ban setup did not finish; IP Limit stays disabled until you run 'x-ui' and open the IP Limit menu. Continuing.${plain}"
@@ -315,7 +408,7 @@ setup_fail2ban() {
 # dying partway through with "Failed to download x-ui".
 require_writable_update_paths() {
     local dir probe
-    for dir in "${xui_folder%/*}" "/usr/bin"; do
+    for dir in "${xui_folder%/*}" "$(dirname "${xui_bin_path}")"; do
         [[ -n "$dir" && -d "$dir" ]] || continue
         probe="${dir}/.x-ui-write-test.$$"
         # A real write test rather than [[ -w ]]: this runs as root, where a
@@ -475,6 +568,28 @@ EOF
     fi
     chmod 644 "$temp_file"
     mv -f "$temp_file" "$dropin" || { rm -f "$temp_file"; return 1; }
+    # Custom XUI_MAIN_FOLDER: the shipped unit hardcodes
+    # /usr/local/x-ui in WorkingDirectory/ExecStart, so without this
+    # drop-in a relocated install's service points at a folder that
+    # does not exist and never starts. Regenerated alongside the
+    # sandbox drop-in; removed again when back on the default folder.
+    local main_dropin="${dropin_dir}/15-xui-main-folder.conf"
+    if [[ "${main_folder}" != "/usr/local/x-ui" ]]; then
+        local main_temp="${main_dropin}.tmp.$$"
+        cat > "$main_temp" << EOF
+# Regenerated by install.sh/update.sh: XUI_MAIN_FOLDER is not the
+# default /usr/local/x-ui, so the unit must run from there.
+[Service]
+WorkingDirectory=${main_folder}
+ExecStart=
+ExecStart=${main_folder}/x-ui
+Environment=XUI_MAIN_FOLDER=${main_folder}
+EOF
+        chmod 644 "$main_temp"
+        mv -f "$main_temp" "$main_dropin" || { rm -f "$main_temp"; return 1; }
+    else
+        rm -f "$main_dropin"
+    fi
     if command -v systemctl > /dev/null 2>&1; then
         systemctl daemon-reload > /dev/null 2>&1 || true
     fi
@@ -495,7 +610,7 @@ _install_xui_service_unit() {
 
     rm -f "$temp_file"
     if [[ "$source_is_url" == "true" ]]; then
-        ${curl_bin} -fLRo "$temp_file" "$source" > /dev/null 2>&1
+        ${curl_bin} -fLR --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 15 --max-time 120 -o "$temp_file" "$source" > /dev/null 2>&1
     else
         cp -f "$source" "$temp_file" > /dev/null 2>&1
     fi
@@ -546,7 +661,7 @@ require_repo_files() {
     for name in "$@"; do
         status=$(${curl_bin} -sIL --retry 3 --connect-timeout 15 -o /dev/null -w '%{http_code}' "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${ref}/${name}")
         if [[ "${status}" != "200" ]]; then
-            _fail "ERROR: ${name} is not available for ${ref} (HTTP ${status}). Update to a release that ships it, or to 'dev-latest'. The current installation is untouched."
+            _fail "ERROR: ${name} is not available for ${ref} (HTTP ${status}). Update to a release that ships it. The current installation is untouched."
         fi
     done
 }
@@ -559,13 +674,14 @@ require_repo_files() {
 # restarts the service, prints manual rollback commands and exits non-zero,
 # so the status file the panel polls never reports success for a
 # half-finished update. XUI_UPDATE_BACKUP_KEEP overrides how many backups
-# are retained (default 5).
+# are retained (default 2: each backup holds a plaintext copy of the whole
+# database, root-only 0700, so retention is kept short on purpose).
 update_backup_dir=""
 update_backup_db=""
 update_stage="download"
-update_backup_keep="${XUI_UPDATE_BACKUP_KEEP:-5}"
+update_backup_keep="${XUI_UPDATE_BACKUP_KEEP:-2}"
 if [[ ! "${update_backup_keep}" =~ ^[0-9]+$ ]] || [[ "${update_backup_keep}" -lt 1 ]]; then
-    update_backup_keep=5
+    update_backup_keep=2
 fi
 
 _db_file_path() {
@@ -580,41 +696,108 @@ service_is_active() {
     fi
 }
 
+# check_disk_space <dir> <need_kb>: refuse to start (or continue) an update
+# that would run the disk dry mid-extraction. Unknown free space (df
+# unavailable/unparsable) does not block.
+check_disk_space() {
+    local dir="$1" need_kb="$2" avail_kb
+    avail_kb=$(df -Pk "${dir}" 2> /dev/null | awk 'NR == 2 {print $4}')
+    [[ "${avail_kb}" =~ ^[0-9]+$ ]] || return 0
+    if [[ "${avail_kb}" -lt "${need_kb}" ]]; then
+        echo -e "${red}Not enough free disk space in ${dir}: need at least $((need_kb / 1024)) MiB, have $((avail_kb / 1024)) MiB. The current installation is untouched.${plain}"
+        return 1
+    fi
+    return 0
+}
+
+# prune_update_backups keeps the newest XUI_UPDATE_BACKUP_KEEP backups
+# and deletes any older than XUI_UPDATE_BACKUP_MAX_AGE_DAYS (default 30):
+# each holds a plaintext database copy, so "kept forever because no newer
+# update ran" is not acceptable retention.
+prune_update_backups() {
+    local db_folder="${XUI_DB_FOLDER:-/etc/x-ui}"
+    local max_age_days="${XUI_UPDATE_BACKUP_MAX_AGE_DAYS:-30}"
+    [[ "${max_age_days}" =~ ^[0-9]+$ ]] || max_age_days=30
+    local backups=() d excess i now mtime
+    for d in "${db_folder}/backup"/update-*; do
+        [[ -d "$d" ]] && backups+=("$d")
+    done
+    excess=$(( ${#backups[@]} - update_backup_keep ))
+    for ((i = 0; i < excess; i++)); do
+        rm -rf -- "${backups[i]}"
+    done
+    now=$(date +%s)
+    for d in "${backups[@]}"; do
+        [[ -d "$d" ]] || continue
+        mtime=$(stat -c %Y "$d" 2> /dev/null || stat -f %m "$d" 2> /dev/null || echo "${now}")
+        if [[ "${mtime}" =~ ^[0-9]+$ ]] && [[ $((now - mtime)) -gt $((max_age_days * 86400)) ]]; then
+            # Never delete the backup this run just took / is using.
+            [[ "$d" == "${update_backup_dir}" ]] && continue
+            rm -rf -- "$d"
+        fi
+    done
+}
+
 backup_before_update() {
     local db_folder db_file stamp suffix
     db_folder="${XUI_DB_FOLDER:-/etc/x-ui}"
     db_file="$(_db_file_path)"
-    stamp="$(date +%Y%m%d-%H%M%S)"
+    stamp="$(date +%Y%m%d-%H%M%S)-$$"
     update_backup_dir="${db_folder}/backup/update-${stamp}"
     mkdir -p "${update_backup_dir}" || return 1
     # The DB holds credentials and client secrets; keep backups root-only.
     chmod 700 "${db_folder}/backup" "${update_backup_dir}" || return 1
     cp -a "${xui_folder}/x-ui" "${update_backup_dir}/x-ui.bak" || return 1
-    # Sidecar binaries too: a failed extraction can leave a half-written
-    # xray/mtg next to the restored old panel binary.
-    local sidecar
-    for sidecar in "${xui_folder}"/bin/xray-linux-* "${xui_folder}"/bin/mtg-linux-*; do
-        [[ -f "$sidecar" ]] || continue
-        cp -a "$sidecar" "${update_backup_dir}/$(basename "$sidecar").bak" || return 1
-    done
-    if [[ -f /usr/bin/x-ui ]]; then
-        cp -a /usr/bin/x-ui "${update_backup_dir}/x-ui.sh.bak" || return 1
+    # The whole folder is moved into the backup at swap time
+    # (old-folder/); these copies cover the pieces outside it.
+    if [[ -f "${xui_bin_path}" ]]; then
+        cp -a "${xui_bin_path}" "${update_backup_dir}/x-ui.sh.bak" || return 1
     fi
     if [[ $release == "alpine" ]]; then
-        if [[ -f /etc/init.d/x-ui ]]; then
-            cp -a /etc/init.d/x-ui "${update_backup_dir}/x-ui.rc.bak" || return 1
+        if [[ -f "${xui_initd_path}" ]]; then
+            cp -a "${xui_initd_path}" "${update_backup_dir}/x-ui.rc.bak" || return 1
         fi
     elif [[ -f "${xui_service}/x-ui.service" ]]; then
         cp -a "${xui_service}/x-ui.service" "${update_backup_dir}/x-ui.service.bak" || return 1
     fi
-    if [[ "${XUI_DB_TYPE:-}" == "postgres" ]]; then
-        echo -e "${yellow}PostgreSQL database in use; no SQLite file to back up. Use pg_dump if you need a DB rollback point.${plain}"
+    # Env file + generated drop-ins: a rollback that restores the binary
+    # but leaves the new unit/drop-ins/env behind is not a rollback.
+    local env_file dropin
+    env_file="$(xui_env_file_path)"
+    if [[ -f "${env_file}" ]]; then
+        cp -a "${env_file}" "${update_backup_dir}/x-ui.env.bak" || return 1
+    fi
+    for dropin in "${xui_service}/x-ui.service.d/10-xui-sandbox.conf" "${xui_service}/x-ui.service.d/15-xui-main-folder.conf"; do
+        if [[ -f "${dropin}" ]]; then
+            cp -a "${dropin}" "${update_backup_dir}/$(basename "${dropin}").bak" || return 1
+        fi
+    done
+    if [[ "${XUI_DB_TYPE:-}" == "postgres" || "${XUI_DB_TYPE:-}" == "postgresql" || "${XUI_DB_TYPE:-}" == "pg" ]]; then
+        # PostgreSQL gets a real rollback point too (previously: a warning
+        # and no way back). No pg_dump / no DSN / dump failure = no update.
+        if ! command -v pg_dump > /dev/null 2>&1; then
+            echo -e "${red}PostgreSQL database in use but pg_dump is not installed; refusing to update without a database rollback point. Install the postgresql-client package first.${plain}"
+            return 1
+        fi
+        if [[ -z "${XUI_DB_DSN:-}" ]]; then
+            echo -e "${red}XUI_DB_TYPE=postgres but XUI_DB_DSN is empty; refusing to update without a database rollback point.${plain}"
+            return 1
+        fi
+        echo -e "${green}Backing up the PostgreSQL database (pg_dump)...${plain}"
+        if ! PGDATABASE="${XUI_DB_DSN}" pg_dump --format=custom --no-owner --no-privileges -f "${update_backup_dir}/x-ui.pg.dump"; then
+            echo -e "${red}pg_dump failed; refusing to update without a database rollback point.${plain}"
+            return 1
+        fi
+        chmod 600 "${update_backup_dir}/x-ui.pg.dump" || return 1
+        update_backup_db="${update_backup_dir}/x-ui.pg.dump"
     elif [[ -f "${db_file}" ]]; then
         cp -a "${db_file}" "${update_backup_dir}/x-ui.db.bak" || return 1
+        chmod 600 "${update_backup_dir}/x-ui.db.bak" || return 1
         update_backup_db="${update_backup_dir}/x-ui.db.bak"
         for suffix in -wal -shm; do
             if [[ -f "${db_file}${suffix}" ]]; then
                 cp -a "${db_file}${suffix}" "${update_backup_dir}/x-ui.db.bak${suffix}" || return 1
+                chmod 600 "${update_backup_dir}/x-ui.db.bak${suffix}" || return 1
             fi
         done
     else
@@ -632,12 +815,14 @@ backup_before_update() {
         else
             echo "  systemctl stop x-ui"
         fi
-        echo "  cp -a ${update_backup_dir}/x-ui.bak ${xui_folder}/x-ui && chmod +x ${xui_folder}/x-ui"
-        if [[ -n "${update_backup_db}" ]]; then
+        echo "  rm -rf ${xui_folder} && cp -a ${update_backup_dir}/old-folder ${xui_folder}"
+        if [[ "${update_backup_db}" == *.pg.dump ]]; then
+            echo "  PGDATABASE='<your XUI_DB_DSN>' pg_restore --clean --if-exists --single-transaction ${update_backup_db}"
+        elif [[ -n "${update_backup_db}" ]]; then
             echo "  cp -a ${update_backup_db} ${db_file}"
         fi
         if [[ -f "${update_backup_dir}/x-ui.sh.bak" ]]; then
-            echo "  cp -a ${update_backup_dir}/x-ui.sh.bak /usr/bin/x-ui && chmod +x /usr/bin/x-ui"
+            echo "  cp -a ${update_backup_dir}/x-ui.sh.bak ${xui_bin_path} && chmod +x ${xui_bin_path}"
         fi
         if [[ $release == "alpine" ]]; then
             echo "  rc-service x-ui start"
@@ -645,15 +830,8 @@ backup_before_update() {
             echo "  systemctl start x-ui"
         fi
     } > "${update_backup_dir}/rollback.txt" || return 1
-    # Prune older backups; names are timestamped so glob order is chronological.
-    local backups=() d excess i
-    for d in "${db_folder}/backup"/update-*; do
-        [[ -d "$d" ]] && backups+=("$d")
-    done
-    excess=$(( ${#backups[@]} - update_backup_keep ))
-    for ((i = 0; i < excess; i++)); do
-        rm -rf -- "${backups[i]}"
-    done
+    chmod 600 "${update_backup_dir}/rollback.txt" || return 1
+    prune_update_backups
     echo -e "${green}Backup of previous version (${current_xui_version:-unknown}) saved to ${update_backup_dir}${plain}"
     return 0
 }
@@ -667,12 +845,14 @@ print_rollback_instructions() {
     else
         echo "  systemctl stop x-ui"
     fi
-    echo "  cp -a ${update_backup_dir}/x-ui.bak ${xui_folder}/x-ui && chmod +x ${xui_folder}/x-ui"
-    if [[ -n "${update_backup_db}" ]]; then
+    echo "  rm -rf ${xui_folder} && cp -a ${update_backup_dir}/old-folder ${xui_folder}"
+    if [[ "${update_backup_db}" == *.pg.dump ]]; then
+        echo "  PGDATABASE='<your XUI_DB_DSN>' pg_restore --clean --if-exists --single-transaction ${update_backup_db}"
+    elif [[ -n "${update_backup_db}" ]]; then
         echo "  cp -a ${update_backup_db} $(_db_file_path)"
     fi
     if [[ -f "${update_backup_dir}/x-ui.sh.bak" ]]; then
-        echo "  cp -a ${update_backup_dir}/x-ui.sh.bak /usr/bin/x-ui && chmod +x /usr/bin/x-ui"
+        echo "  cp -a ${update_backup_dir}/x-ui.sh.bak ${xui_bin_path} && chmod +x ${xui_bin_path}"
     fi
     if [[ $release == "alpine" ]]; then
         echo "  rc-service x-ui start"
@@ -681,109 +861,263 @@ print_rollback_instructions() {
     fi
 }
 
-# Failure after the service was stopped: restore the old binary (and the DB
-# once migrate may have run -- before that the live DB is untouched and the
-# old binary still matches it), restart, print manual commands, exit 1.
-fail_with_rollback() {
-    local msg="$1" suffix
-    echo -e "${red}ERROR: ${msg}${plain}"
-    if [[ -z "${update_backup_dir}" || ! -f "${update_backup_dir}/x-ui.bak" ]]; then
-        echo -e "${red}No backup available to roll back to; the panel may not start until this is fixed.${plain}"
-        exit 1
+# _restore_copy <src> <dst>: cp -a, falling back to a copy without
+# ownership preservation when
+# preserving ownership is refused (setgid parent, dropped capabilities,
+# NFS root-squash): the content was copied either way, and a rollback
+# must not report failure — or worse, be abandoned — over ownership.
+_restore_copy() {
+    if cp -a "$1" "$2" 2> /dev/null; then
+        return 0
     fi
-    echo -e "${yellow}Rolling back to the previous version (${current_xui_version:-unknown})...${plain}"
+    if [[ -d "$1" ]]; then
+        rm -rf "$2" || return 1
+    fi
+    # GNU cp can preserve everything except ownership; busybox cp
+    # (Alpine) cannot, so plain recursive copy is the last resort.
+    cp -r --preserve=mode,timestamps,links "$1" "$2" 2> /dev/null || cp -r "$1" "$2"
+}
+
+# restore_from_backup puts back EVERYTHING the update replaced: the whole
+# main folder (binary, xray/mtg sidecars, geo data, config), the menu
+# script, unit + drop-ins + env file, and the database (SQLite file or
+# pg_restore) once migration may have run. Returns non-zero if any piece
+# could not be restored.
+restore_from_backup() {
+    local suffix rollback_ok=1
     if [[ $release == "alpine" ]]; then
         rc-service x-ui stop > /dev/null 2>&1
     else
         systemctl stop x-ui > /dev/null 2>&1
     fi
-    local rollback_ok=1
-    mkdir -p "${xui_folder}" || rollback_ok=0
-    cp -a "${update_backup_dir}/x-ui.bak" "${xui_folder}/x-ui" && chmod +x "${xui_folder}/x-ui" || rollback_ok=0
-    local sidecar_bak sidecar_name
-    mkdir -p "${xui_folder}/bin" || rollback_ok=0
-    for sidecar_bak in "${update_backup_dir}"/xray-linux-*.bak "${update_backup_dir}"/mtg-linux-*.bak; do
-        [[ -f "$sidecar_bak" ]] || continue
-        sidecar_name="$(basename "$sidecar_bak" .bak)"
-        cp -a "$sidecar_bak" "${xui_folder}/bin/${sidecar_name}" && chmod +x "${xui_folder}/bin/${sidecar_name}" || rollback_ok=0
-    done
-    if [[ -f "${update_backup_dir}/x-ui.sh.bak" ]]; then
-        cp -a "${update_backup_dir}/x-ui.sh.bak" /usr/bin/x-ui && chmod +x /usr/bin/x-ui || rollback_ok=0
+    if [[ -d "${update_backup_dir}/old-folder" ]]; then
+        rm -rf "${xui_folder}" || rollback_ok=0
+        _restore_copy "${update_backup_dir}/old-folder" "${xui_folder}" || rollback_ok=0
+        chmod +x "${xui_folder}/x-ui" 2> /dev/null || rollback_ok=0
+    elif [[ -f "${update_backup_dir}/x-ui.bak" ]]; then
+        mkdir -p "${xui_folder}" || rollback_ok=0
+        _restore_copy "${update_backup_dir}/x-ui.bak" "${xui_folder}/x-ui" && chmod +x "${xui_folder}/x-ui" || rollback_ok=0
+    else
+        rollback_ok=0
     fi
+    if [[ -f "${update_backup_dir}/x-ui.sh.bak" ]]; then
+        _restore_copy "${update_backup_dir}/x-ui.sh.bak" "${xui_bin_path}" && chmod +x "${xui_bin_path}" || rollback_ok=0
+    fi
+    local env_file dropin_name
+    env_file="$(xui_env_file_path)"
+    if [[ -f "${update_backup_dir}/x-ui.env.bak" ]]; then
+        _restore_copy "${update_backup_dir}/x-ui.env.bak" "${env_file}" || rollback_ok=0
+        chmod 600 "${env_file}" 2> /dev/null || true
+    fi
+    for dropin_name in 10-xui-sandbox.conf 15-xui-main-folder.conf; do
+        if [[ -f "${update_backup_dir}/${dropin_name}.bak" ]]; then
+            mkdir -p "${xui_service}/x-ui.service.d" || rollback_ok=0
+            _restore_copy "${update_backup_dir}/${dropin_name}.bak" "${xui_service}/x-ui.service.d/${dropin_name}" || rollback_ok=0
+        fi
+    done
     if [[ -n "${update_backup_db}" ]]; then
         case "${update_stage}" in
             migrated | started | configured)
-                cp -a "${update_backup_db}" "$(_db_file_path)" || rollback_ok=0
-                for suffix in -wal -shm; do
-                    if [[ -f "${update_backup_db}${suffix}" ]]; then
-                        cp -a "${update_backup_db}${suffix}" "$(_db_file_path)${suffix}" || rollback_ok=0
+                if [[ "${update_backup_db}" == *.pg.dump ]]; then
+                    if command -v pg_restore > /dev/null 2>&1 && [[ -n "${XUI_DB_DSN:-}" ]]; then
+                        PGDATABASE="${XUI_DB_DSN}" pg_restore --clean --if-exists --no-owner --no-privileges --single-transaction "${update_backup_db}" > /dev/null 2>&1 || rollback_ok=0
                     else
-                        rm -f "$(_db_file_path)${suffix}"
+                        rollback_ok=0
                     fi
-                done
+                else
+                    _restore_copy "${update_backup_db}" "$(_db_file_path)" || rollback_ok=0
+                    for suffix in -wal -shm; do
+                        if [[ -f "${update_backup_db}${suffix}" ]]; then
+                            _restore_copy "${update_backup_db}${suffix}" "$(_db_file_path)${suffix}" || rollback_ok=0
+                        else
+                            rm -f "$(_db_file_path)${suffix}"
+                        fi
+                    done
+                fi
                 ;;
         esac
     fi
     if [[ $release == "alpine" ]]; then
         if [[ -f "${update_backup_dir}/x-ui.rc.bak" ]]; then
-            cp -a "${update_backup_dir}/x-ui.rc.bak" /etc/init.d/x-ui && chmod +x /etc/init.d/x-ui || rollback_ok=0
+            _restore_copy "${update_backup_dir}/x-ui.rc.bak" "${xui_initd_path}" && chmod +x "${xui_initd_path}" || rollback_ok=0
             rc-update add x-ui > /dev/null 2>&1
         fi
         rc-service x-ui start > /dev/null 2>&1
     else
         if [[ -f "${update_backup_dir}/x-ui.service.bak" ]]; then
-            cp -a "${update_backup_dir}/x-ui.service.bak" "${xui_service}/x-ui.service" || rollback_ok=0
+            _restore_copy "${update_backup_dir}/x-ui.service.bak" "${xui_service}/x-ui.service" || rollback_ok=0
             systemctl daemon-reload > /dev/null 2>&1
             systemctl enable x-ui > /dev/null 2>&1
         fi
         systemctl start x-ui > /dev/null 2>&1
     fi
-    # Give the restored service a moment to come up before judging it.
     local attempt
     for attempt in 1 2 3 4 5; do
         service_is_active && break
         sleep 2
     done
-    if [[ "${rollback_ok}" -eq 1 ]] && service_is_active; then
+    [[ "${rollback_ok}" -eq 1 ]] && service_is_active
+}
+
+# Failure after the service was stopped: restore everything, restart,
+# print manual commands, exit 1.
+fail_with_rollback() {
+    local msg="$1"
+    echo -e "${red}ERROR: ${msg}${plain}"
+    if [[ -z "${update_backup_dir}" || ! -d "${update_backup_dir}" ]]; then
+        echo -e "${red}No backup available to roll back to; the panel may not start until this is fixed.${plain}"
+        clear_update_journal
+        exit 1
+    fi
+    echo -e "${yellow}Rolling back to the previous version (${current_xui_version:-unknown})...${plain}"
+    if restore_from_backup; then
         echo -e "${green}Rollback complete; the previous version is running again.${plain}"
     else
         echo -e "${red}Automatic rollback did not fully succeed; use the manual commands below.${plain}"
     fi
     print_rollback_instructions
+    clear_update_journal
     exit 1
 }
 
-# Post-update health check: the service must be active and the installed
-# binary must report the target version (dev-latest has no fixed version,
-# so there any readable version + active service passes).
+# recover_interrupted_update runs at the start of an update: a journal
+# left by a power loss / kill -9 mid-swap means the folder state is
+# unknown, so roll back to the journal's backup before doing anything
+# else. A completed update clears its journal, so a journal here is
+# always an interrupted one.
+recover_interrupted_update() {
+    local journal stage backup_dir
+    journal="$(update_journal_file)"
+    [[ -f "${journal}" ]] || return 0
+    stage="$(journal_value stage)"
+    backup_dir="$(journal_value backup_dir)"
+    if [[ -z "${backup_dir}" || ! -d "${backup_dir}" || "${stage}" == "done" || "${stage}" == "download" ]]; then
+        clear_update_journal
+        return 0
+    fi
+    echo -e "${yellow}A previous update was interrupted (stage: ${stage:-unknown}); rolling back to ${backup_dir} before continuing...${plain}"
+    update_backup_dir="${backup_dir}"
+    update_stage="${stage}"
+    if [[ -f "${backup_dir}/x-ui.pg.dump" ]]; then
+        update_backup_db="${backup_dir}/x-ui.pg.dump"
+    elif [[ -f "${backup_dir}/x-ui.db.bak" ]]; then
+        update_backup_db="${backup_dir}/x-ui.db.bak"
+    fi
+    if restore_from_backup; then
+        echo -e "${green}Interrupted update rolled back; the previous version is running again.${plain}"
+        clear_update_journal
+        update_backup_dir=""
+        update_backup_db=""
+        update_stage="download"
+        return 0
+    fi
+    echo -e "${red}Could not roll back the interrupted update automatically.${plain}"
+    print_rollback_instructions
+    exit 1
+}
+
+# panel_http_probe: the panel must actually answer HTTP(S) on its
+# configured port/path, not merely have a live process. Any HTTP status
+# proves the listener; 000 (curl failure) does not.
+panel_http_probe() {
+    local settings port webpath cert scheme code
+    settings="$("${xui_folder}/x-ui" setting -show true 2> /dev/null)" || return 1
+    port=$(printf '%s\n' "${settings}" | awk '/^port: / {print $2}')
+    webpath=$(printf '%s\n' "${settings}" | awk '/^webBasePath:/ {sub(/^webBasePath: ?/, ""); print}')
+    [[ "${port}" =~ ^[0-9]+$ ]] || return 1
+    cert=$("${xui_folder}/x-ui" setting -getCert true 2> /dev/null | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
+    scheme="http"
+    [[ -n "${cert}" ]] && scheme="https"
+    code=$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "${scheme}://127.0.0.1:${port}${webpath:-/}" 2> /dev/null)
+    [[ -n "${code}" && "${code}" != "000" ]]
+}
+
+# Database probe: the DB file must exist, be non-empty, and answer a
+# read query (sqlite3 quick_check when available; the panel binary's
+# own settings read as fallback). Postgres installs rely on the HTTP
+# probe (panel cannot serve without its DB) plus pg_isready if present.
+panel_db_probe() {
+    if [[ "${XUI_DB_TYPE:-}" == "postgres" || "${XUI_DB_TYPE:-}" == "postgresql" || "${XUI_DB_TYPE:-}" == "pg" ]]; then
+        if command -v pg_isready > /dev/null 2>&1 && [[ -n "${XUI_DB_DSN:-}" ]]; then
+            pg_isready -d "${XUI_DB_DSN}" -t 3 > /dev/null 2>&1
+            return $?
+        fi
+        return 0
+    fi
+    local db_file="${XUI_DB_FOLDER:-/etc/x-ui}/x-ui.db"
+    [[ -s "${db_file}" ]] || return 1
+    if command -v sqlite3 > /dev/null 2>&1; then
+        local result
+        result=$(sqlite3 -readonly -cmd '.timeout 3000' "${db_file}" 'PRAGMA quick_check(1);' 2> /dev/null)
+        [[ "${result}" == "ok" ]]
+        return $?
+    fi
+    "${xui_folder}/x-ui" setting -show true > /dev/null 2>&1
+}
+
+# Core probe: the bundled Xray binary must execute, and when a live
+# config with inbounds exists the core process must be running (a
+# panel that serves HTTP while its core crash-loops is not healthy).
+panel_core_probe() {
+    local xray_bin=""
+    for candidate in "${xui_folder}"/bin/xray-linux-* "${xui_folder}"/bin/xray; do
+        if [[ -x "${candidate}" ]]; then
+            xray_bin="${candidate}"
+            break
+        fi
+    done
+    [[ -n "${xray_bin}" ]] || return 1
+    "${xray_bin}" version > /dev/null 2>&1 || return 1
+    local config_file="${xui_folder}/bin/config.json"
+    if [[ -s "${config_file}" ]] && grep -q '"inbounds"' "${config_file}" 2> /dev/null; then
+        pgrep -f "$(basename "${xray_bin}")" > /dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+# Post-update health check: service active across consecutive checks, the
+# binary reports the target version, AND the panel answers HTTP on its
+# own port/path (a process that is up but not serving is not healthy).
 health_check_after_update() {
     local expected_version="" actual_version="" attempt
-    if [[ "${tag_version}" != "dev-latest" ]]; then
-        expected_version="${tag_version#v}"
-        expected_version="${expected_version%%-*}"
-    fi
-    for attempt in $(seq 1 20); do
+    expected_version="${tag_version#v}"
+    expected_version="${expected_version%%-*}"
+    local active_streak=0
+    for attempt in $(seq 1 30); do
         actual_version=$("${xui_folder}/x-ui" -v 2> /dev/null | tr -d '[:space:]')
         if [[ -n "${expected_version}" && -n "${actual_version}" && "${actual_version}" != "${expected_version}" ]]; then
             echo -e "${red}Health check failed: expected panel version ${expected_version}, binary reports ${actual_version}${plain}"
             return 1
         fi
-        if service_is_active && [[ -n "${actual_version}" ]]; then
-            echo -e "${green}Health check passed: service active, panel version ${actual_version}${plain}"
-            return 0
+        if service_is_active && [[ -n "${actual_version}" ]] && panel_http_probe && panel_db_probe && panel_core_probe; then
+            active_streak=$((active_streak + 1))
+            if [[ "${active_streak}" -ge 3 ]]; then
+                echo -e "${green}Health check passed: service stayed active, panel version ${actual_version}, HTTP/DB/core probes OK${plain}"
+                return 0
+            fi
+        else
+            active_streak=0
         fi
         sleep 2
     done
-    echo -e "${red}Health check failed: x-ui service is not active after the update (binary version: ${actual_version:-unknown})${plain}"
+    echo -e "${red}Health check failed: x-ui service is not active/serving after the update (binary version: ${actual_version:-unknown})${plain}"
     return 1
 }
 
 update_x-ui() {
-    cd ${xui_folder%/x-ui}/ || _fail "ERROR: Cannot enter ${xui_folder%/x-ui}/"
+    # Optional version argument: `update.sh v3.12.0-xrpanel` (or
+    # 3.12.0). Previously the argument was accepted and
+    # silently ignored, updating to latest instead of the asked version.
+    local requested_tag="${1:-}"
+    local parent_dir
+    parent_dir="$(dirname "${xui_folder}")"
+    mkdir -p "${parent_dir}" || _fail "ERROR: Cannot create ${parent_dir}"
+    cd "${parent_dir}" || _fail "ERROR: Cannot enter ${parent_dir}/"
     command -v sha256sum > /dev/null 2>&1 || _fail "ERROR: Command 'sha256sum' not found; cannot verify the release checksum."
     command -v tar > /dev/null 2>&1 || _fail "ERROR: Command 'tar' not found."
 
     load_xui_env
+    recover_interrupted_update
 
     if [ -f "${xui_folder}/x-ui" ]; then
         current_xui_version=$(${xui_folder}/x-ui -v 2> /dev/null | tr -d '[:space:]')
@@ -792,14 +1126,23 @@ update_x-ui() {
         fi
         echo -e "${green}Current x-ui version: ${current_xui_version}${plain}"
     else
-        _fail "ERROR: Current x-ui version: unknown"
+        _fail "ERROR: Current x-ui version: unknown (no binary at ${xui_folder}/x-ui)"
     fi
 
+    check_disk_space "${parent_dir}" 1048576 || _fail "ERROR: Insufficient disk space for the update."
     echo -e "${green}Downloading new x-ui version...${plain}"
 
-    # XUI_UPDATE_TAG lets the panel target a specific release tag (e.g. the
-    # rolling dev-latest pre-release). Empty keeps the default latest-stable flow.
-    if [[ -n "${XUI_UPDATE_TAG}" ]]; then
+    # Target resolution: explicit argument wins, then XUI_UPDATE_TAG
+    # (the panel), then latest stable.
+    if [[ -n "${requested_tag}" ]]; then
+        tag_version="${requested_tag}"
+        if [[ "${tag_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            tag_version="v${tag_version}-xrpanel"
+        elif [[ ! "${tag_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-xrpanel)?$ ]]; then
+            _fail "ERROR: Invalid version argument '${requested_tag}'; use e.g. v3.12.0-xrpanel or 3.12.0."
+        fi
+        echo -e "${green}Using requested update tag: ${tag_version}${plain}"
+    elif [[ -n "${XUI_UPDATE_TAG}" ]]; then
         tag_version="${XUI_UPDATE_TAG}"
         echo -e "${green}Using update tag: ${tag_version}${plain}"
     else
@@ -810,38 +1153,52 @@ update_x-ui() {
         latest_url=$(${curl_bin} -sSLI -o /dev/null -w '%{url_effective}' --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest" 2> /dev/null)
         tag_version=${latest_url##*/tag/}
         if [[ "$tag_version" == "$latest_url" || -z "$tag_version" || "$tag_version" == "latest" ]]; then
-            tag_version=$(${curl_bin} -Ls "https://api.github.com/repos/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+            tag_version=$(${curl_bin} -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
         fi
         if [[ ! -n "$tag_version" ]]; then
             _fail "ERROR: Failed to fetch x-ui version, it may be due to GitHub API restrictions, please try it later"
         fi
     fi
-    echo -e "Got x-ui latest version: ${tag_version}, beginning the installation..."
-    # x-ui.rc and the unit files must come from the binary's own release; only the
-    # rolling dev build tracks main. x-ui.sh ships in the archive and needs no GitHub check.
-    script_ref="${tag_version}"
-    if [[ "${tag_version}" == "dev-latest" ]]; then
-        script_ref="main"
+    # Rollback floor, same as the panel picker and install.sh: at or
+    # below v3.11.23 a release has no verified update.sh/.sha256 asset
+    # set and predates the database schema guard, so never install it
+    # from here either — whichever source named the tag (argument,
+    # XUI_UPDATE_TAG, or the latest-release lookup).
+    if true; then
+        if [[ ! "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-xrpanel)?$ ]]; then
+            _fail "ERROR: Invalid target version '${tag_version}'; use e.g. v3.12.0-xrpanel or 3.12.0."
+        fi
+        _tag_numeric="${tag_version#v}"
+        _tag_numeric="${_tag_numeric%-xrpanel}"
+        _min_version="3.11.24"
+        if [[ "$(printf '%s\n' "$_min_version" "$_tag_numeric" | sort -V | head -n1)" != "$_min_version" ]]; then
+            _fail "ERROR: Version ${tag_version} is below the minimum installable version v${_min_version}-xrpanel (older releases have no verified update.sh asset); refusing to install or roll back to it. The current installation is untouched."
+        fi
     fi
-    # The unit files are only fetched when the release tarball lacks them, so
-    # they are checked at that point instead of here.
+    echo -e "Got x-ui target version: ${tag_version}, beginning the installation..."
+    # x-ui.rc and the unit files must come from the binary's own
+    # release. x-ui.sh ships in the archive and needs no GitHub check.
+    script_ref="${tag_version}"
     [[ $release == "alpine" ]] && require_repo_files "${script_ref}" "x-ui.rc"
-    wait_for_release_asset "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz"
-    ${curl_bin} -fLRo ${xui_folder}-linux-$(arch).tar.gz https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz 2> /dev/null
-    if [[ $? -ne 0 ]]; then
+    local arch_name
+    arch_name="$(arch)" || _fail "ERROR: Unsupported CPU architecture: $(uname -m)"
+    archive="${xui_folder}-linux-${arch_name}.tar.gz"
+    wait_for_release_asset "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${tag_version}/x-ui-linux-${arch_name}.tar.gz"
+    # Bounded, retried download: no timeout/retry meant a stalled
+    # connection hung the update (and its lock) forever.
+    if ! ${curl_bin} -fLR --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 15 --speed-limit 1024 --speed-time 120 --max-time 1800 -o "${archive}" "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${tag_version}/x-ui-linux-${arch_name}.tar.gz" 2> /dev/null; then
+        rm -f "${archive}"
         _fail "ERROR: Failed to download x-ui, please be sure that your server can access GitHub"
     fi
-    if [[ ! -s ${xui_folder}-linux-$(arch).tar.gz ]]; then
-        rm ${xui_folder}-linux-$(arch).tar.gz -f > /dev/null 2>&1
+    if [[ ! -s "${archive}" ]]; then
+        rm -f "${archive}"
         _fail "ERROR: Downloaded x-ui release archive is empty, please be sure that your server can access GitHub"
     fi
     # Releases publish <asset>.sha256 next to each archive. A mismatch, a
     # failed sidecar download or a missing sidecar (404) all abort the
-    # update: an unverified archive is never installed. That means releases
-    # predating the sidecar can no longer be update targets.
-    archive="${xui_folder}-linux-$(arch).tar.gz"
+    # update: an unverified archive is never installed.
     rm -f "${archive}.sha256"
-    sidecar_code=$(${curl_bin} -sL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 60 -o "${archive}.sha256" -w '%{http_code}' "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz.sha256" 2> /dev/null)
+    sidecar_code=$(${curl_bin} -sL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 15 --max-time 120 -o "${archive}.sha256" -w '%{http_code}' "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${tag_version}/x-ui-linux-${arch_name}.tar.gz.sha256" 2> /dev/null)
     if [[ "${sidecar_code}" == "200" ]]; then
         expected_sha256=$(awk 'NR == 1 {print $1}' "${archive}.sha256")
         actual_sha256=$(sha256sum "${archive}" | awk '{print $1}')
@@ -856,178 +1213,187 @@ update_x-ui() {
         _fail "ERROR: No checksum published for ${tag_version} (HTTP 404); refusing to install an unverified archive. The current installation is untouched."
     else
         rm -f "${archive}.sha256" "${archive}"
-        _fail "ERROR: Failed to download the checksum for x-ui-linux-$(arch).tar.gz (HTTP ${sidecar_code})"
+        _fail "ERROR: Failed to download the checksum for x-ui-linux-${arch_name}.tar.gz (HTTP ${sidecar_code})"
     fi
+
+    local archive_kb
+    archive_kb=$(du -k "${archive}" 2> /dev/null | awk '{print $1}')
+    if [[ "${archive_kb}" =~ ^[0-9]+$ ]]; then
+        check_disk_space "${parent_dir}" $((archive_kb * 4 + 262144)) || { rm -f "${archive}"; _fail "ERROR: Insufficient disk space to extract the update and keep a rollback backup."; }
+    fi
+
+    # Extract and validate in a staging directory FIRST, while the old
+    # panel keeps running. The old code extracted in place over the live
+    # folder after deleting pieces of it: an interrupted extraction left
+    # a folder that was neither version.
+    local staging_dir
+    staging_dir=$(mktemp -d "${parent_dir}/.x-ui-staging.XXXXXX") || { rm -f "${archive}"; _fail "ERROR: Could not create the staging directory in ${parent_dir}."; }
+    if ! tar -xzf "${archive}" -C "${staging_dir}" > /dev/null 2>&1; then
+        rm -rf "${staging_dir}" "${archive}"
+        _fail "ERROR: Failed to extract the x-ui release archive; the current installation is untouched."
+    fi
+    rm -f "${archive}"
+    if [[ ! -s "${staging_dir}/x-ui/x-ui" || ! -s "${staging_dir}/x-ui/x-ui.sh" ]] || ! bash -n "${staging_dir}/x-ui/x-ui.sh"; then
+        rm -rf "${staging_dir}"
+        _fail "ERROR: Extracted archive is missing a valid x-ui binary or x-ui.sh; the current installation is untouched."
+    fi
+    chmod +x "${staging_dir}/x-ui/x-ui" "${staging_dir}/x-ui/x-ui.sh" || { rm -rf "${staging_dir}"; _fail "ERROR: Could not make the staged binary executable."; }
+    if ! "${staging_dir}/x-ui/x-ui" -v > /dev/null 2>&1; then
+        rm -rf "${staging_dir}"
+        _fail "ERROR: Staged x-ui binary does not run on this machine; the current installation is untouched."
+    fi
+    # ARM naming: the panel maps GOARCH=arm to "arm32" for Xray; mtg keeps "arm".
+    if [[ "${arch_name}" == "armv5" || "${arch_name}" == "armv6" || "${arch_name}" == "armv7" ]]; then
+        mv "${staging_dir}/x-ui/bin/xray-linux-${arch_name}" "${staging_dir}/x-ui/bin/xray-linux-arm32" || { rm -rf "${staging_dir}"; _fail "ERROR: Failed to rename the Xray binary for ARM."; }
+        chmod +x "${staging_dir}/x-ui/bin/xray-linux-arm32" || true
+        if [[ -f "${staging_dir}/x-ui/bin/mtg-linux-${arch_name}" ]]; then
+            mv "${staging_dir}/x-ui/bin/mtg-linux-${arch_name}" "${staging_dir}/x-ui/bin/mtg-linux-arm" || { rm -rf "${staging_dir}"; _fail "ERROR: Failed to rename the mtg binary for ARM."; }
+            chmod +x "${staging_dir}/x-ui/bin/mtg-linux-arm" || true
+        fi
+    fi
+    chmod +x "${staging_dir}/x-ui/bin/xray-linux-${arch_name}" 2> /dev/null || true
+    chmod +x "${staging_dir}/x-ui/bin/mtg-linux-${arch_name}" 2> /dev/null || true
+    chmod +x "${staging_dir}/x-ui/bin/mtg-linux-arm" 2> /dev/null || true
 
     # Download everything before x-ui stops, because its Xray and any panel egress bridge
     # stop with it. Alpine's init script is the only file the archive lacks.
     if [[ $release == "alpine" ]]; then
         echo -e "${green}Downloading startup unit x-ui.rc...${plain}"
-        xui_rc_temp="/etc/init.d/x-ui.tmp.$$"
+        xui_rc_temp="${xui_initd_path}.tmp.$$"
         rm -f "${xui_rc_temp}"
-        ${curl_bin} -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${script_ref}/x-ui.rc" > /dev/null 2>&1
-        if [[ $? -ne 0 ]]; then
-            rm -f "${xui_rc_temp}" "${archive}"
+        if ! ${curl_bin} -fLR --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 15 --max-time 120 -o "${xui_rc_temp}" "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${script_ref}/x-ui.rc" > /dev/null 2>&1; then
+            rm -f "${xui_rc_temp}"
+            rm -rf "${staging_dir}"
             _fail "ERROR: Failed to download startup unit x-ui.rc, please be sure that your server can access GitHub"
         fi
         if [[ ! -s "${xui_rc_temp}" ]]; then
-            rm -f "${xui_rc_temp}" "${archive}"
+            rm -f "${xui_rc_temp}"
+            rm -rf "${staging_dir}"
             _fail "ERROR: Downloaded startup unit x-ui.rc is empty, please be sure that your server can access GitHub"
         fi
     fi
 
-    if [[ -e ${xui_folder}/ ]]; then
-        echo -e "${green}Stopping x-ui...${plain}"
-        if [[ $release == "alpine" ]]; then
-            if [ ! -f "/etc/init.d/x-ui" ]; then
-                rm x-ui-linux-$(arch).tar.gz -f > /dev/null 2>&1
-                _fail "ERROR: x-ui service unit not installed."
-            fi
-            rc-service x-ui stop > /dev/null 2>&1
-        else
-            if [ ! -f "${xui_service}/x-ui.service" ]; then
-                rm x-ui-linux-$(arch).tar.gz -f > /dev/null 2>&1
-                _fail "ERROR: x-ui systemd unit not installed."
-            fi
-            systemctl stop x-ui > /dev/null 2>&1
-        fi
-        if service_is_active; then
-            rm -f "${archive}"
-            _fail "ERROR: x-ui service is still running after stop; refusing to replace files under a live panel. The current installation is untouched."
-        fi
-        update_stage="stopped"
-        # Back up DB + old binary before anything is replaced. On failure,
-        # restart the old panel and abort -- never update without a backup.
-        if ! backup_before_update; then
-            echo -e "${red}ERROR: Failed to back up the current installation; aborting the update.${plain}"
-            if [[ $release == "alpine" ]]; then
-                rc-service x-ui start > /dev/null 2>&1
-            else
-                systemctl start x-ui > /dev/null 2>&1
-            fi
-            rm -f "${archive}"
-            exit 1
-        fi
-        if [[ $release == "alpine" ]]; then
-            rc-update del x-ui > /dev/null 2>&1
-            echo -e "${green}Removing old service unit version...${plain}"
-            rm -f /etc/init.d/x-ui > /dev/null 2>&1
-        else
-            systemctl disable x-ui > /dev/null 2>&1
-            echo -e "${green}Removing old systemd unit version...${plain}"
-            rm ${xui_service}/x-ui.service -f > /dev/null 2>&1
-            systemctl daemon-reload > /dev/null 2>&1
-        fi
-        # Kill any leftover mtg (MTProto) sidecars. x-ui runs them outside its own
-        # lifecycle, so on Linux a stale one can survive the stop and keep holding
-        # an inbound port with an outdated secret, silently breaking new clients.
-        # The new panel respawns a clean mtg per inbound on next start.
-        pkill -f 'mtg-linux-[^ ]* run ' > /dev/null 2>&1 || true
-        pkill -f 'tuic-server.*-c .*bin/tuic/tuic_[0-9]+\.json' > /dev/null 2>&1 || true
-        echo -e "${green}Removing old x-ui version...${plain}"
-        rm ${xui_folder} -f > /dev/null 2>&1
-        rm ${xui_folder}/x-ui.service -f > /dev/null 2>&1
-        rm ${xui_folder}/x-ui.service.debian -f > /dev/null 2>&1
-        rm ${xui_folder}/x-ui.service.arch -f > /dev/null 2>&1
-        rm ${xui_folder}/x-ui.service.rhel -f > /dev/null 2>&1
-        rm ${xui_folder}/x-ui -f > /dev/null 2>&1
-        rm ${xui_folder}/x-ui.sh -f > /dev/null 2>&1
-        echo -e "${green}Removing old mtg version...${plain}"
-        rm ${xui_folder}/bin/mtg-linux-$(arch) -f > /dev/null 2>&1
-        echo -e "${green}Removing old xray version...${plain}"
-        rm ${xui_folder}/bin/xray-linux-$(arch) -f > /dev/null 2>&1
-        echo -e "${green}Removing old README and LICENSE file...${plain}"
-        rm ${xui_folder}/bin/README.md -f > /dev/null 2>&1
-        rm ${xui_folder}/bin/LICENSE -f > /dev/null 2>&1
-        rm ${xui_folder}/bin/tuic-server -f > /dev/null 2>&1
-        rm ${xui_folder}/bin/tuic -rf > /dev/null 2>&1
-    else
-        rm x-ui-linux-$(arch).tar.gz -f > /dev/null 2>&1
+    if [[ ! -e ${xui_folder}/ ]]; then
+        rm -rf "${staging_dir}"
         _fail "ERROR: x-ui not installed."
     fi
-
-    if [[ -e ${xui_folder}/x-ui ]]; then
-        fail_with_rollback "Old x-ui binary could not be removed."
+    echo -e "${green}Stopping x-ui...${plain}"
+    if [[ $release == "alpine" ]]; then
+        if [ ! -f "${xui_initd_path}" ]; then
+            rm -rf "${staging_dir}"
+            _fail "ERROR: x-ui service unit not installed."
+        fi
+        rc-service x-ui stop > /dev/null 2>&1
+    else
+        if [ ! -f "${xui_service}/x-ui.service" ]; then
+            rm -rf "${staging_dir}"
+            _fail "ERROR: x-ui systemd unit not installed."
+        fi
+        systemctl stop x-ui > /dev/null 2>&1
     fi
+    if service_is_active; then
+        rm -rf "${staging_dir}"
+        _fail "ERROR: x-ui service is still running after stop; refusing to replace files under a live panel. The current installation is untouched."
+    fi
+    update_stage="stopped"
+    write_update_journal
+    # Back up DB + unit/env/drop-ins before anything is replaced. On
+    # failure, restart the old panel and abort -- never update without
+    # a backup.
+    if ! backup_before_update; then
+        echo -e "${red}ERROR: Failed to back up the current installation; aborting the update.${plain}"
+        if [[ $release == "alpine" ]]; then
+            rc-service x-ui start > /dev/null 2>&1
+        else
+            systemctl start x-ui > /dev/null 2>&1
+        fi
+        rm -rf "${staging_dir}"
+        clear_update_journal
+        exit 1
+    fi
+    write_update_journal
+    # Kill leftover mtg/tuic sidecars; the new panel respawns clean ones.
+    pkill -f 'mtg-linux-[^ ]* run ' > /dev/null 2>&1 || true
+    pkill -f 'tuic-server.*-c .*bin/tuic/tuic_[0-9]+\.json' > /dev/null 2>&1 || true
+
+    # Atomic-ish swap: old folder moves into the backup (kept for
+    # rollback/manual recovery), staged folder moves into place. Both
+    # are renames on the same filesystem; the journal records the stage
+    # so a power loss between them is recovered on the next run.
+    update_stage="swapping"
+    write_update_journal
+    if ! mv "${xui_folder}" "${update_backup_dir}/old-folder"; then
+        rm -rf "${staging_dir}"
+        fail_with_rollback "Could not move the current installation into the backup."
+    fi
+    if ! mv "${staging_dir}/x-ui" "${xui_folder}"; then
+        rm -rf "${staging_dir}"
+        fail_with_rollback "Could not move the new installation into place."
+    fi
+    rmdir "${staging_dir}" 2> /dev/null || rm -rf "${staging_dir}"
     update_stage="replaced"
-    echo -e "${green}Installing new x-ui version...${plain}"
-    tar zxvf x-ui-linux-$(arch).tar.gz > /dev/null 2>&1
-    if [[ $? -ne 0 ]]; then
-        rm x-ui-linux-$(arch).tar.gz -f > /dev/null 2>&1
-        fail_with_rollback "Failed to extract the x-ui release archive."
-    fi
-    rm x-ui-linux-$(arch).tar.gz -f > /dev/null 2>&1
-    cd x-ui > /dev/null 2>&1
-    if [[ $? -ne 0 || ! -s x-ui ]]; then
-        fail_with_rollback "Extracted x-ui archive is missing the x-ui binary."
-    fi
-    chmod +x x-ui > /dev/null 2>&1 || fail_with_rollback "Failed to make the new x-ui binary executable."
+    write_update_journal
+    cd "${xui_folder}" || fail_with_rollback "Could not enter ${xui_folder}."
 
-    # Check the system's architecture and rename the file accordingly.
-    # The panel binary maps GOARCH=arm to "arm32" (internal/xray/process.go),
-    # so the Xray binary must be named xray-linux-arm32; mtg keeps plain "arm".
-    if [[ $(arch) == "armv5" || $(arch) == "armv6" || $(arch) == "armv7" ]]; then
-        mv bin/xray-linux-$(arch) bin/xray-linux-arm32 > /dev/null 2>&1 || fail_with_rollback "Failed to rename the Xray binary for ARM."
-        chmod +x bin/xray-linux-arm32 > /dev/null 2>&1 || fail_with_rollback "Failed to make the Xray binary executable."
-        if [[ -f bin/mtg-linux-$(arch) ]]; then
-            mv bin/mtg-linux-$(arch) bin/mtg-linux-arm > /dev/null 2>&1 || fail_with_rollback "Failed to rename the mtg binary for ARM."
-            chmod +x bin/mtg-linux-arm > /dev/null 2>&1 || fail_with_rollback "Failed to make the mtg binary executable."
+    # Restore custom bin/ files the release does not ship (hand-placed
+    # geo data), never overwriting shipped files or runtime state.
+    if [[ -d "${update_backup_dir}/old-folder/bin" ]]; then
+        local restored_custom_bin=() f rel
+        while IFS= read -r -d '' f; do
+            rel="${f#"${update_backup_dir}/old-folder/bin"/}"
+            case "${rel}" in
+                config.json | mtproto | mtproto/* | tuic | tuic/* | tuic-server | tuic-server-*) continue ;;
+            esac
+            if [[ ! -e "bin/${rel}" ]]; then
+                mkdir -p "bin/$(dirname "${rel}")"
+                cp -a "${f}" "bin/${rel}"
+                restored_custom_bin+=("${rel}")
+            fi
+        done < <(find "${update_backup_dir}/old-folder/bin" \( -type f -o -type l \) -print0)
+        if [[ ${#restored_custom_bin[@]} -gt 0 ]]; then
+            echo -e "${green}Restored custom file(s) in bin/ not shipped by this release: ${restored_custom_bin[*]}${plain}"
         fi
     fi
-
-    chmod +x x-ui > /dev/null 2>&1 || fail_with_rollback "Failed to make the new x-ui binary executable."
-    if [[ -f bin/xray-linux-$(arch) ]]; then
-        chmod +x bin/xray-linux-$(arch) > /dev/null 2>&1 || fail_with_rollback "Failed to make the Xray binary executable."
-    fi
-    if [[ -f bin/mtg-linux-arm ]]; then
-        chmod +x bin/mtg-linux-arm > /dev/null 2>&1 || fail_with_rollback "Failed to make the mtg binary executable."
-    elif [[ -f bin/mtg-linux-$(arch) ]]; then
-        chmod +x bin/mtg-linux-$(arch) > /dev/null 2>&1 || fail_with_rollback "Failed to make the mtg binary executable."
-    fi
+    rm -f bin/tuic-server bin/tuic-server-* > /dev/null 2>&1 || true
+    rm -rf bin/tuic > /dev/null 2>&1 || true
 
     # The archive's x-ui.sh is built from the same commit as the binary.
     echo -e "${green}Installing x-ui.sh script...${plain}"
-    local xui_script_temp="/usr/bin/x-ui-temp.$$"
-    if [[ ! -s x-ui.sh ]]; then
-        fail_with_rollback "Extracted x-ui archive is missing x-ui.sh."
-    fi
-    if ! cp -f x-ui.sh "${xui_script_temp}" || ! mv -f "${xui_script_temp}" /usr/bin/x-ui; then
+    local xui_script_temp="${xui_bin_path}-temp.$$"
+    if ! cp -f "${xui_folder}/x-ui.sh" "${xui_script_temp}" || ! mv -f "${xui_script_temp}" "${xui_bin_path}"; then
         rm -f "${xui_script_temp}"
         fail_with_rollback "Failed to install x-ui.sh script."
     fi
-
-    chmod +x ${xui_folder}/x-ui.sh > /dev/null 2>&1 || fail_with_rollback "Failed to make x-ui.sh executable."
-    chmod +x /usr/bin/x-ui > /dev/null 2>&1 || fail_with_rollback "Failed to make /usr/bin/x-ui executable."
+    chmod +x "${xui_folder}/x-ui.sh" > /dev/null 2>&1 || fail_with_rollback "Failed to make x-ui.sh executable."
+    chmod +x "${xui_bin_path}" > /dev/null 2>&1 || fail_with_rollback "Failed to make ${xui_bin_path} executable."
     mkdir -p /var/log/x-ui > /dev/null 2>&1 || echo -e "${yellow}Warning: could not create /var/log/x-ui.${plain}"
-
-    echo -e "${green}Changing owner...${plain}"
-    chown -R root:root ${xui_folder} > /dev/null 2>&1 || echo -e "${yellow}Warning: chown of ${xui_folder} failed.${plain}"
-
+    chown -R root:root "${xui_folder}" > /dev/null 2>&1 || echo -e "${yellow}Warning: chown of ${xui_folder} failed.${plain}"
     if [ -f "${xui_folder}/bin/config.json" ]; then
-        echo -e "${green}Changing on config file permissions...${plain}"
-        chmod 640 ${xui_folder}/bin/config.json > /dev/null 2>&1
+        chmod 640 "${xui_folder}/bin/config.json" > /dev/null 2>&1
     fi
 
     # Finish the schema/data migrations before the service starts, so the service and
     # config_after_update's CLI calls never run them on the same database at once (#6728).
     echo -e "${green}Migrating database...${plain}"
     update_stage="migrated"
+    write_update_journal
     if ! "${xui_folder}/x-ui" migrate; then
         fail_with_rollback "Database migration with the new binary failed."
     fi
 
     if [[ $release == "alpine" ]]; then
         echo -e "${green}Installing startup unit x-ui.rc...${plain}"
-        mv -f "${xui_rc_temp}" /etc/init.d/x-ui
+        mv -f "${xui_rc_temp}" "${xui_initd_path}"
         if [[ $? -ne 0 ]]; then
             rm -f "${xui_rc_temp}"
             fail_with_rollback "Failed to install startup unit x-ui.rc."
         fi
-        chmod +x /etc/init.d/x-ui > /dev/null 2>&1 || fail_with_rollback "Failed to make x-ui.rc executable."
-        chown root:root /etc/init.d/x-ui > /dev/null 2>&1
+        chmod +x "${xui_initd_path}" > /dev/null 2>&1 || fail_with_rollback "Failed to make x-ui.rc executable."
+        chown root:root "${xui_initd_path}" > /dev/null 2>&1
         rc-update add x-ui > /dev/null 2>&1 || fail_with_rollback "Failed to enable the x-ui service (rc-update add)."
         rc-service x-ui start > /dev/null 2>&1 || fail_with_rollback "Failed to start the x-ui service."
         update_stage="started"
+        write_update_journal
     else
         if [ -f "x-ui.service" ]; then
             echo -e "${green}Installing systemd unit...${plain}"
@@ -1089,9 +1455,11 @@ update_x-ui() {
         systemctl enable x-ui > /dev/null 2>&1 || fail_with_rollback "Failed to enable the x-ui service."
         systemctl start x-ui > /dev/null 2>&1 || fail_with_rollback "Failed to start the x-ui service."
         update_stage="started"
+        write_update_journal
     fi
 
     update_stage="configured"
+    write_update_journal
     if ! config_after_update; then
         fail_with_rollback "Post-update configuration failed."
     fi
@@ -1104,6 +1472,9 @@ update_x-ui() {
     # Never fatal.
     setup_fail2ban
 
+    update_stage="done"
+    clear_update_journal
+    prune_update_backups
     echo -e "${green}x-ui ${tag_version}${plain} updating finished, it is running now..."
     if [[ -n "${update_backup_dir}" ]]; then
         echo -e "${green}Previous version backup kept at ${update_backup_dir} (rollback.txt inside has the restore commands).${plain}"
@@ -1130,6 +1501,19 @@ update_x-ui() {
 }
 
 echo -e "${green}Running...${plain}"
+load_xui_env
+acquire_maintenance_lock
 require_writable_update_paths
-install_base || echo -e "${yellow}Warning: dependency installation reported errors; continuing if the required tools are present.${plain}"
-update_x-ui $1
+if ! install_base; then
+    # Not silently ignored: continue only when every tool the update
+    # actually needs is already present, and say so loudly.
+    missing_tools=""
+    for tool in curl tar sha256sum openssl flock; do
+        command -v "${tool}" > /dev/null 2>&1 || missing_tools="${missing_tools} ${tool}"
+    done
+    if [[ -n "${missing_tools}" ]]; then
+        _fail "ERROR: Dependency installation failed and required tools are missing:${missing_tools}. Fix the package manager and retry; the current installation is untouched."
+    fi
+    echo -e "${yellow}Warning: dependency installation reported errors, but all required tools are present; continuing.${plain}"
+fi
+update_x-ui "$1"
