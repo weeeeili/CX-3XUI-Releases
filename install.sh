@@ -2239,7 +2239,7 @@ install_x-ui() {
         # There is no dev channel: only versioned XRPanel releases.
         if true; then
             # Same tag contract as update.sh and the panel picker:
-            # 3.12.2 / v3.12.2 / v3.12.2-xrpanel all mean the XRPanel
+            # 3.13.0 / v3.13.0 / v3.13.0-xrpanel all mean the XRPanel
             # release tag; anything else is refused before it can
             # reach a download URL. The floor matches the panel's
             # rollback floor: at/below v3.11.23 there is no verified
@@ -2249,7 +2249,7 @@ install_x-ui() {
             elif [[ "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
                 tag_version="${tag_version}-xrpanel"
             elif [[ ! "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-xrpanel$ ]]; then
-                echo -e "${red}Invalid version argument '${tag_version}'; use e.g. v3.12.2-xrpanel or 3.12.2. Exiting installation.${plain}"
+                echo -e "${red}Invalid version argument '${tag_version}'; use e.g. v3.13.0-xrpanel or 3.13.0. Exiting installation.${plain}"
                 exit 1
             fi
             tag_version_numeric=${tag_version#v}
