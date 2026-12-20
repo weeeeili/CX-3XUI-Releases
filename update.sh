@@ -1105,8 +1105,8 @@ health_check_after_update() {
 }
 
 update_x-ui() {
-    # Optional version argument: `update.sh v3.12.0-xrpanel` (or
-    # 3.12.0). Previously the argument was accepted and
+    # Optional version argument: `update.sh v3.12.1-xrpanel` (or
+    # 3.12.1). Previously the argument was accepted and
     # silently ignored, updating to latest instead of the asked version.
     local requested_tag="${1:-}"
     local parent_dir
@@ -1139,7 +1139,7 @@ update_x-ui() {
         if [[ "${tag_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             tag_version="v${tag_version}-xrpanel"
         elif [[ ! "${tag_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-xrpanel)?$ ]]; then
-            _fail "ERROR: Invalid version argument '${requested_tag}'; use e.g. v3.12.0-xrpanel or 3.12.0."
+            _fail "ERROR: Invalid version argument '${requested_tag}'; use e.g. v3.12.1-xrpanel or 3.12.1."
         fi
         echo -e "${green}Using requested update tag: ${tag_version}${plain}"
     elif [[ -n "${XUI_UPDATE_TAG}" ]]; then
@@ -1166,7 +1166,7 @@ update_x-ui() {
     # XUI_UPDATE_TAG, or the latest-release lookup).
     if true; then
         if [[ ! "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-xrpanel)?$ ]]; then
-            _fail "ERROR: Invalid target version '${tag_version}'; use e.g. v3.12.0-xrpanel or 3.12.0."
+            _fail "ERROR: Invalid target version '${tag_version}'; use e.g. v3.12.1-xrpanel or 3.12.1."
         fi
         _tag_numeric="${tag_version#v}"
         _tag_numeric="${_tag_numeric%-xrpanel}"
