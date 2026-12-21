@@ -28,6 +28,10 @@ XUI_REPO_OWNER="${XUI_REPO_OWNER:=weeeeili}"
 XUI_REPO_NAME="${XUI_REPO_NAME:=CX-3XUI-Releases}"
 xui_folder="${XUI_MAIN_FOLDER:=/usr/local/x-ui}"
 xui_service="${XUI_SERVICE:=/etc/systemd/system}"
+# Overridable only so the rollback path can be exercised against a
+# fake installation tree in tests; production defaults unchanged.
+xui_bin_path="${XUI_BIN_PATH:-/usr/bin/x-ui}"
+xui_initd_path="${XUI_INITD_PATH:-/etc/init.d/x-ui}"
 
 # check root
 [[ $EUID -ne 0 ]] && echo -e "${red}Fatal error: ${plain} Please run this script with root privilege \n " && exit 1
@@ -81,6 +85,7 @@ export NONINTERACTIVE
 # kept beside the new one until the health check passes, so it can be
 # moved back by hand.
 old_install_backup=""
+install_backup_dir=""
 install_staging_dir=""
 install_archive_file=""
 install_lock_dir=""
@@ -2122,32 +2127,171 @@ check_disk_space() {
     return 0
 }
 
-# rollback_install restores the previous installation moved aside during
-# the swap and restarts it. No-op (with a message) on a fresh install.
+# install_env_file_path mirrors the env-file locations used below.
+install_env_file_path() {
+    if [[ -n "${XUI_ENV_FILE:-}" ]]; then
+        echo "${XUI_ENV_FILE}"
+        return 0
+    fi
+    case "${release}" in
+        ubuntu | debian | armbian) echo "/etc/default/x-ui" ;;
+        arch | manjaro | parch | alpine) echo "/etc/conf.d/x-ui" ;;
+        *) echo "/etc/sysconfig/x-ui" ;;
+    esac
+}
+
+# backup_before_overwrite snapshots everything an overwrite install
+# replaces besides the main folder (database, menu script, unit/rc,
+# env file, generated drop-ins) into <db>/backup/install-<stamp>
+# (0700). Without it a rollback restored the old folder onto a
+# database the new binary had already migrated, with the new unit
+# and menu — not a rollback. Failure aborts before anything stops.
+backup_before_overwrite() {
+    local db_folder db_file stamp suffix env_file dropin
+    db_folder="${XUI_DB_FOLDER:-/etc/x-ui}"
+    db_file="${db_folder}/x-ui.db"
+    stamp="$(date +%Y%m%d-%H%M%S)-$$"
+    install_backup_dir="${db_folder}/backup/install-${stamp}"
+    mkdir -p "${install_backup_dir}" || return 1
+    chmod 700 "${db_folder}/backup" "${install_backup_dir}" || return 1
+    if [[ -f "${xui_bin_path}" ]]; then
+        cp -a "${xui_bin_path}" "${install_backup_dir}/x-ui.sh.bak" || return 1
+    fi
+    if [[ $release == "alpine" ]]; then
+        if [[ -f "${xui_initd_path}" ]]; then
+            cp -a "${xui_initd_path}" "${install_backup_dir}/x-ui.rc.bak" || return 1
+        fi
+    elif [[ -f "${xui_service}/x-ui.service" ]]; then
+        cp -a "${xui_service}/x-ui.service" "${install_backup_dir}/x-ui.service.bak" || return 1
+    fi
+    env_file="$(install_env_file_path)"
+    if [[ -f "${env_file}" ]]; then
+        cp -a "${env_file}" "${install_backup_dir}/x-ui.env.bak" || return 1
+    fi
+    for dropin in "${xui_service}/x-ui.service.d/10-xui-sandbox.conf" "${xui_service}/x-ui.service.d/15-xui-main-folder.conf"; do
+        if [[ -f "${dropin}" ]]; then
+            cp -a "${dropin}" "${install_backup_dir}/$(basename "${dropin}").bak" || return 1
+        fi
+    done
+    if [[ "${XUI_DB_TYPE:-}" == "postgres" || "${XUI_DB_TYPE:-}" == "postgresql" || "${XUI_DB_TYPE:-}" == "pg" ]]; then
+        if ! command -v pg_dump > /dev/null 2>&1 || [[ -z "${XUI_DB_DSN:-}" ]]; then
+            echo -e "${red}PostgreSQL in use but pg_dump/XUI_DB_DSN unavailable; refusing to overwrite without a database rollback point.${plain}" >&2
+            return 1
+        fi
+        if ! PGDATABASE="${XUI_DB_DSN}" pg_dump --format=custom --no-owner --no-privileges -f "${install_backup_dir}/x-ui.pg.dump"; then
+            echo -e "${red}pg_dump failed; refusing to overwrite without a database rollback point.${plain}" >&2
+            return 1
+        fi
+        chmod 600 "${install_backup_dir}/x-ui.pg.dump" || return 1
+    elif [[ -f "${db_file}" ]]; then
+        cp -a "${db_file}" "${install_backup_dir}/x-ui.db.bak" || return 1
+        chmod 600 "${install_backup_dir}/x-ui.db.bak" || return 1
+        for suffix in -wal -shm; do
+            if [[ -f "${db_file}${suffix}" ]]; then
+                cp -a "${db_file}${suffix}" "${install_backup_dir}/x-ui.db.bak${suffix}" || return 1
+                chmod 600 "${install_backup_dir}/x-ui.db.bak${suffix}" || return 1
+            fi
+        done
+    else
+        echo -e "${red}Database file ${db_file} not found; refusing to overwrite an existing installation without a backup.${plain}" >&2
+        return 1
+    fi
+    echo -e "${green}Previous installation backup saved to ${install_backup_dir}${plain}"
+    return 0
+}
+
+# rollback_install restores the previous installation moved aside
+# during the swap, plus the database/unit/env/menu snapshot, then
+# restarts it and verifies it actually serves (HTTP/DB/core
+# probes). Returns non-zero when any piece or the health check
+# fails — it previously claimed "restored and restarted" even when
+# the start failed. No-op (with a message) on a fresh install.
 rollback_install() {
     if [[ -z "${old_install_backup}" || ! -d "${old_install_backup}" ]]; then
         echo -e "${red}No previous installation to roll back to; the new files are left in ${xui_folder} for inspection${plain}"
         return 1
     fi
+    local rollback_ok=1 suffix env_file dropin_name db_file
     echo -e "${yellow}Rolling back to the previous installation...${plain}"
     if [[ $release == "alpine" ]]; then
         rc-service x-ui stop > /dev/null 2>&1 || true
     else
         systemctl stop x-ui > /dev/null 2>&1 || true
     fi
-    rm -rf "${xui_folder}"
+    rm -rf "${xui_folder}" || rollback_ok=0
     if ! mv "${old_install_backup}" "${xui_folder}"; then
         echo -e "${red}Rollback failed: previous installation is still at ${old_install_backup}${plain}"
         return 1
     fi
     old_install_backup=""
-    if [[ $release == "alpine" ]]; then
-        rc-service x-ui start > /dev/null 2>&1 || true
-    else
-        systemctl start x-ui > /dev/null 2>&1 || true
+    if [[ -n "${install_backup_dir}" && -d "${install_backup_dir}" ]]; then
+        if [[ -f "${install_backup_dir}/x-ui.sh.bak" ]]; then
+            cp -a "${install_backup_dir}/x-ui.sh.bak" "${xui_bin_path}" && chmod +x "${xui_bin_path}" || rollback_ok=0
+        fi
+        env_file="$(install_env_file_path)"
+        if [[ -f "${install_backup_dir}/x-ui.env.bak" ]]; then
+            cp -a "${install_backup_dir}/x-ui.env.bak" "${env_file}" || rollback_ok=0
+            chmod 600 "${env_file}" 2> /dev/null || true
+        fi
+        for dropin_name in 10-xui-sandbox.conf 15-xui-main-folder.conf; do
+            if [[ -f "${install_backup_dir}/${dropin_name}.bak" ]]; then
+                mkdir -p "${xui_service}/x-ui.service.d" || rollback_ok=0
+                cp -a "${install_backup_dir}/${dropin_name}.bak" "${xui_service}/x-ui.service.d/${dropin_name}" || rollback_ok=0
+            fi
+        done
+        db_file="${XUI_DB_FOLDER:-/etc/x-ui}/x-ui.db"
+        if [[ -f "${install_backup_dir}/x-ui.pg.dump" ]]; then
+            if command -v pg_restore > /dev/null 2>&1 && [[ -n "${XUI_DB_DSN:-}" ]]; then
+                PGDATABASE="${XUI_DB_DSN}" pg_restore --clean --if-exists --no-owner --no-privileges --single-transaction "${install_backup_dir}/x-ui.pg.dump" > /dev/null 2>&1 || rollback_ok=0
+            else
+                rollback_ok=0
+            fi
+        elif [[ -f "${install_backup_dir}/x-ui.db.bak" ]]; then
+            cp -a "${install_backup_dir}/x-ui.db.bak" "${db_file}" || rollback_ok=0
+            for suffix in -wal -shm; do
+                if [[ -f "${install_backup_dir}/x-ui.db.bak${suffix}" ]]; then
+                    cp -a "${install_backup_dir}/x-ui.db.bak${suffix}" "${db_file}${suffix}" || rollback_ok=0
+                else
+                    rm -f "${db_file}${suffix}"
+                fi
+            done
+        fi
+        if [[ $release == "alpine" ]]; then
+            if [[ -f "${install_backup_dir}/x-ui.rc.bak" ]]; then
+                cp -a "${install_backup_dir}/x-ui.rc.bak" "${xui_initd_path}" && chmod +x "${xui_initd_path}" || rollback_ok=0
+                rc-update add x-ui > /dev/null 2>&1 || rollback_ok=0
+            fi
+        elif [[ -f "${install_backup_dir}/x-ui.service.bak" ]]; then
+            cp -a "${install_backup_dir}/x-ui.service.bak" "${xui_service}/x-ui.service" || rollback_ok=0
+            systemctl daemon-reload > /dev/null 2>&1 || rollback_ok=0
+            systemctl enable x-ui > /dev/null 2>&1 || rollback_ok=0
+        fi
     fi
-    echo -e "${yellow}Previous installation restored and restarted${plain}"
-    return 0
+    if [[ $release == "alpine" ]]; then
+        rc-service x-ui start > /dev/null 2>&1 || rollback_ok=0
+    else
+        systemctl start x-ui > /dev/null 2>&1 || rollback_ok=0
+    fi
+    local attempt healthy=0
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        local active=1
+        if [[ $release == "alpine" ]]; then
+            rc-service x-ui status > /dev/null 2>&1 || active=0
+        else
+            systemctl is-active --quiet x-ui || active=0
+        fi
+        if [[ "${active}" -eq 1 ]] && panel_http_probe && panel_db_probe && panel_core_probe; then
+            healthy=1
+            break
+        fi
+        sleep 2
+    done
+    if [[ "${rollback_ok}" -eq 1 && "${healthy}" -eq 1 ]]; then
+        echo -e "${green}Previous installation restored; rollback health check passed (HTTP/DB/core probes OK)${plain}"
+        return 0
+    fi
+    echo -e "${red}Rollback did not fully succeed (restore_ok=${rollback_ok} healthy=${healthy}); backup kept at ${install_backup_dir:-unknown}, previous folder restored to ${xui_folder}. Check the service manually.${plain}" >&2
+    return 1
 }
 
 
@@ -2164,6 +2308,72 @@ panel_http_probe() {
     [[ -n "${cert}" ]] && scheme="https"
     code=$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "${scheme}://127.0.0.1:${port}${webpath:-/}" 2> /dev/null)
     [[ -n "${code}" && "${code}" != "000" ]]
+}
+
+# panel_db_probe / panel_core_probe: same contract as update.sh.
+panel_db_probe() {
+    if [[ "${XUI_DB_TYPE:-}" == "postgres" || "${XUI_DB_TYPE:-}" == "postgresql" || "${XUI_DB_TYPE:-}" == "pg" ]]; then
+        if command -v pg_isready > /dev/null 2>&1 && [[ -n "${XUI_DB_DSN:-}" ]]; then
+            pg_isready -d "${XUI_DB_DSN}" -t 3 > /dev/null 2>&1
+            return $?
+        fi
+        return 0
+    fi
+    local db_file="${XUI_DB_FOLDER:-/etc/x-ui}/x-ui.db"
+    [[ -s "${db_file}" ]] || return 1
+    if command -v sqlite3 > /dev/null 2>&1; then
+        local result
+        result=$(sqlite3 -readonly -cmd '.timeout 3000' "${db_file}" 'PRAGMA quick_check(1);' 2> /dev/null)
+        [[ "${result}" == "ok" ]]
+        return $?
+    fi
+    "${xui_folder}/x-ui" setting -show true > /dev/null 2>&1
+}
+
+panel_core_probe() {
+    local xray_bin="" candidate
+    for candidate in "${xui_folder}"/bin/xray-linux-* "${xui_folder}"/bin/xray; do
+        if [[ -x "${candidate}" ]]; then
+            xray_bin="${candidate}"
+            break
+        fi
+    done
+    [[ -n "${xray_bin}" ]] || return 1
+    "${xray_bin}" version > /dev/null 2>&1 || return 1
+    local config_file="${xui_folder}/bin/config.json"
+    if [[ -s "${config_file}" ]] && grep -Eq '"inbounds"[[:space:]]*:[[:space:]]*\[[[:space:]]*\{' "${config_file}" 2> /dev/null; then
+        pgrep -f "$(basename "${xray_bin}")" > /dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+# probe_staged_cores <staging_xui_dir>: staged Xray must execute
+# (and accept the live config) before the old panel is stopped.
+probe_staged_cores() {
+    local staged="$1" candidate xray_bin=""
+    for candidate in "${staged}"/bin/xray-linux-* "${staged}"/bin/xray; do
+        [[ -f "${candidate}" ]] && chmod +x "${candidate}" 2> /dev/null
+        if [[ -x "${candidate}" ]]; then
+            xray_bin="${candidate}"
+            break
+        fi
+    done
+    if [[ -z "${xray_bin}" ]]; then
+        echo -e "${red}ERROR: Staged archive has no executable Xray core in ${staged}/bin; the existing installation is untouched.${plain}" >&2
+        return 1
+    fi
+    if ! "${xray_bin}" version > /dev/null 2>&1; then
+        echo -e "${red}ERROR: Staged Xray core ${xray_bin} does not run on this machine; the existing installation is untouched.${plain}" >&2
+        return 1
+    fi
+    local config_file="${xui_folder}/bin/config.json"
+    if [[ -s "${config_file}" ]]; then
+        if ! "${xray_bin}" run -test -c "${config_file}" > /dev/null 2>&1; then
+            echo -e "${red}ERROR: Staged Xray core rejects the current config ${config_file}; the existing installation is untouched.${plain}" >&2
+            return 1
+        fi
+    fi
+    return 0
 }
 
 # health_check_after_install: the service must stay active across several
@@ -2185,10 +2395,10 @@ health_check_after_install() {
         else
             systemctl is-active --quiet x-ui || active=0
         fi
-        if [[ "${active}" -eq 1 && -n "${actual_version}" ]] && panel_http_probe; then
+        if [[ "${active}" -eq 1 && -n "${actual_version}" ]] && panel_http_probe && panel_db_probe && panel_core_probe; then
             active_streak=$((active_streak + 1))
             if [[ "${active_streak}" -ge 3 ]]; then
-                echo -e "${green}Health check passed: service stayed active, panel version ${actual_version}, HTTP probe OK${plain}"
+                echo -e "${green}Health check passed: service stayed active, panel version ${actual_version}, HTTP/DB/core probes OK${plain}"
                 return 0
             fi
         else
@@ -2239,7 +2449,7 @@ install_x-ui() {
         # There is no dev channel: only versioned XRPanel releases.
         if true; then
             # Same tag contract as update.sh and the panel picker:
-            # 3.13.1 / v3.13.1 / v3.13.1-xrpanel all mean the XRPanel
+            # 3.14.0 / v3.14.0 / v3.14.0-xrpanel all mean the XRPanel
             # release tag; anything else is refused before it can
             # reach a download URL. The floor matches the panel's
             # rollback floor: at/below v3.11.23 there is no verified
@@ -2249,7 +2459,7 @@ install_x-ui() {
             elif [[ "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
                 tag_version="${tag_version}-xrpanel"
             elif [[ ! "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-xrpanel$ ]]; then
-                echo -e "${red}Invalid version argument '${tag_version}'; use e.g. v3.13.1-xrpanel or 3.13.1. Exiting installation.${plain}"
+                echo -e "${red}Invalid version argument '${tag_version}'; use e.g. v3.14.0-xrpanel or 3.14.0. Exiting installation.${plain}"
                 exit 1
             fi
             tag_version_numeric=${tag_version#v}
@@ -2288,7 +2498,7 @@ install_x-ui() {
     if [[ $release == "alpine" ]]; then
         require_repo_files "${script_ref}" "x-ui.rc"
     fi
-    local xui_script_temp="/usr/bin/x-ui-temp.$$"
+    local xui_script_temp="${xui_bin_path}-temp.$$"
     local archive_file="${xui_folder}-linux-$(arch).tar.gz"
     install_archive_file="${archive_file}"
     local archive_kb
@@ -2322,6 +2532,10 @@ install_x-ui() {
         echo -e "${red}Extracted x-ui binary does not run on this machine; the existing installation has not been touched${plain}"
         exit 1
     fi
+    if ! probe_staged_cores "${staging_dir}/x-ui"; then
+        rm -rf "${staging_dir}"
+        exit 1
+    fi
     # The panel binary maps GOARCH=arm to "arm32" (internal/xray/process.go),
     # so the Xray binary must be named xray-linux-arm32; mtg keeps plain "arm".
     if [[ $(arch) == "armv5" || $(arch) == "armv6" || $(arch) == "armv7" ]]; then
@@ -2342,7 +2556,15 @@ install_x-ui() {
     # Swap: stop the old service, move the old installation aside (kept
     # until the new one passes its health check), move the staged one in.
     old_install_backup=""
+    install_backup_dir=""
     if [[ -e ${xui_folder}/ ]]; then
+        # Snapshot DB/unit/env/menu before stopping anything; a
+        # failed snapshot aborts with the old panel still running.
+        if ! backup_before_overwrite; then
+            rm -rf "${staging_dir}"
+            echo -e "${red}Could not back up the existing installation; aborting with it untouched and still running.${plain}"
+            exit 1
+        fi
         if [[ $release == "alpine" ]]; then
             rc-service x-ui stop > /dev/null 2>&1 || true
             if rc-service x-ui status > /dev/null 2>&1; then
@@ -2407,13 +2629,13 @@ install_x-ui() {
 
     # Update x-ui cli from the tarball's x-ui.sh and set permission
     rm -f "${xui_script_temp}"
-    cp -f "${xui_folder}/x-ui.sh" "${xui_script_temp}" && mv -f "${xui_script_temp}" /usr/bin/x-ui
+    cp -f "${xui_folder}/x-ui.sh" "${xui_script_temp}" && mv -f "${xui_script_temp}" "${xui_bin_path}"
     if [[ $? -ne 0 ]]; then
         rm -f "${xui_script_temp}"
         echo -e "${red}Failed to install x-ui.sh${plain}"
         rollback_install; exit 1
     fi
-    chmod +x /usr/bin/x-ui
+    chmod +x "${xui_bin_path}"
     mkdir -p /var/log/x-ui
     config_after_install
     config_status=$?
@@ -2455,7 +2677,7 @@ install_x-ui() {
     fi
 
     if [[ $release == "alpine" ]]; then
-        xui_rc_temp="/etc/init.d/x-ui.tmp.$$"
+        xui_rc_temp="${xui_initd_path}.tmp.$$"
         rm -f "${xui_rc_temp}"
         # Only the release's own ref: falling back to main would pair an
         # init script from a different version with this binary.
@@ -2470,13 +2692,13 @@ install_x-ui() {
             echo -e "${red}Downloaded x-ui.rc is empty${plain}"
             rollback_install; exit 1
         fi
-        mv -f "${xui_rc_temp}" /etc/init.d/x-ui
+        mv -f "${xui_rc_temp}" "${xui_initd_path}"
         if [[ $? -ne 0 ]]; then
             rm -f "${xui_rc_temp}"
             echo -e "${red}Failed to install x-ui.rc${plain}"
             rollback_install; exit 1
         fi
-        chmod +x /etc/init.d/x-ui
+        chmod +x "${xui_initd_path}"
         rc-update add x-ui || { echo -e "${red}Failed to enable the x-ui service (rc-update add)${plain}"; rollback_install; exit 1; }
         rc-service x-ui start || { echo -e "${red}Failed to start the x-ui service${plain}"; rollback_install; exit 1; }
     else
