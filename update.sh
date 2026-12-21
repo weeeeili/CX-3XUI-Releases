@@ -215,13 +215,31 @@ update_journal_file() {
 write_update_journal() {
     local journal
     journal="$(update_journal_file)"
-    mkdir -p "$(dirname "${journal}")" 2> /dev/null || true
+    mkdir -p "$(dirname "${journal}")" 2> /dev/null || return 1
     {
         printf 'stage=%s\n' "${update_stage:-download}"
         printf 'backup_dir=%s\n' "${update_backup_dir:-}"
         printf 'target=%s\n' "${tag_version:-}"
         printf 'main_folder=%s\n' "${xui_folder}"
-    } > "${journal}.tmp.$$" 2> /dev/null && chmod 600 "${journal}.tmp.$$" && mv -f "${journal}.tmp.$$" "${journal}"
+    } > "${journal}.tmp.$$" 2> /dev/null && chmod 600 "${journal}.tmp.$$" && mv -f "${journal}.tmp.$$" "${journal}" || {
+        rm -f "${journal}.tmp.$$"
+        echo -e "${red}ERROR: Could not write the update journal ${journal}; a power loss now would leave no recovery record.${plain}" >&2
+        return 1
+    }
+    # Read back: a journal that does not contain this stage/backup
+    # is not a recovery record.
+    [[ "$(journal_value stage)" == "${update_stage:-download}" ]] || return 1
+    return 0
+}
+
+# journal_or_rollback <stage>: record the stage durably or roll
+# back. Continuing past a failed journal write silently removed
+# the power-loss recovery the journal exists for.
+journal_or_rollback() {
+    update_stage="$1"
+    if ! write_update_journal; then
+        fail_with_rollback "Could not write the update journal at stage ${update_stage}."
+    fi
 }
 
 clear_update_journal() {
@@ -956,6 +974,25 @@ restore_from_backup() {
         service_is_active && break
         sleep 2
     done
+    # Rollback health check, same probes as post-update: a live
+    # process that does not serve HTTP, cannot read its DB, or has
+    # a dead core is NOT a successful rollback.
+    if [[ "${rollback_ok}" -eq 1 ]]; then
+        local healthy=0
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if service_is_active && panel_http_probe && panel_db_probe && panel_core_probe; then
+                healthy=1
+                break
+            fi
+            sleep 2
+        done
+        if [[ "${healthy}" -ne 1 ]]; then
+            echo -e "${red}Rollback health check failed: previous version is not serving (service/HTTP/DB/core probe).${plain}" >&2
+            rollback_ok=0
+        else
+            echo -e "${green}Rollback health check passed: previous version serving, HTTP/DB/core probes OK${plain}"
+        fi
+    fi
     [[ "${rollback_ok}" -eq 1 ]] && service_is_active
 }
 
@@ -995,6 +1032,17 @@ recover_interrupted_update() {
         clear_update_journal
         return 0
     fi
+    # Only ever roll back from a backup under the DB folder's
+    # backup/ directory: a journal pointing elsewhere (corrupt or
+    # planted) must not make restore rm -rf the install and copy
+    # an arbitrary tree into place.
+    case "${backup_dir}" in
+        "${XUI_DB_FOLDER:-/etc/x-ui}/backup/update-"*) ;;
+        *)
+            echo -e "${red}Update journal names an unexpected backup dir ${backup_dir}; refusing automatic rollback. Inspect it manually.${plain}" >&2
+            exit 1
+            ;;
+    esac
     echo -e "${yellow}A previous update was interrupted (stage: ${stage:-unknown}); rolling back to ${backup_dir} before continuing...${plain}"
     update_backup_dir="${backup_dir}"
     update_stage="${stage}"
@@ -1014,6 +1062,38 @@ recover_interrupted_update() {
     echo -e "${red}Could not roll back the interrupted update automatically.${plain}"
     print_rollback_instructions
     exit 1
+}
+
+# probe_staged_cores <staging_xui_dir>: the staged Xray binary must
+# execute BEFORE the old panel is stopped/swapped. A broken core in
+# the archive previously surfaced only in the post-update health
+# check, after the swap + migration, forcing a full rollback.
+probe_staged_cores() {
+    local staged="$1" candidate xray_bin=""
+    for candidate in "${staged}"/bin/xray-linux-* "${staged}"/bin/xray; do
+        [[ -f "${candidate}" ]] && chmod +x "${candidate}" 2> /dev/null
+        if [[ -x "${candidate}" ]]; then
+            xray_bin="${candidate}"
+            break
+        fi
+    done
+    if [[ -z "${xray_bin}" ]]; then
+        echo -e "${red}ERROR: Staged archive has no executable Xray core in ${staged}/bin; the current installation is untouched.${plain}" >&2
+        return 1
+    fi
+    if ! "${xray_bin}" version > /dev/null 2>&1; then
+        echo -e "${red}ERROR: Staged Xray core ${xray_bin} does not run on this machine; the current installation is untouched.${plain}" >&2
+        return 1
+    fi
+    # When a live config exists, the staged core must accept it.
+    local config_file="${xui_folder}/bin/config.json"
+    if [[ -s "${config_file}" ]]; then
+        if ! "${xray_bin}" run -test -c "${config_file}" > /dev/null 2>&1; then
+            echo -e "${red}ERROR: Staged Xray core rejects the current config ${config_file}; the current installation is untouched.${plain}" >&2
+            return 1
+        fi
+    fi
+    return 0
 }
 
 # panel_http_probe: the panel must actually answer HTTP(S) on its
@@ -1069,7 +1149,7 @@ panel_core_probe() {
     [[ -n "${xray_bin}" ]] || return 1
     "${xray_bin}" version > /dev/null 2>&1 || return 1
     local config_file="${xui_folder}/bin/config.json"
-    if [[ -s "${config_file}" ]] && grep -q '"inbounds"' "${config_file}" 2> /dev/null; then
+    if [[ -s "${config_file}" ]] && grep -Eq '"inbounds"[[:space:]]*:[[:space:]]*\[[[:space:]]*\{' "${config_file}" 2> /dev/null; then
         pgrep -f "$(basename "${xray_bin}")" > /dev/null 2>&1 || return 1
     fi
     return 0
@@ -1105,8 +1185,8 @@ health_check_after_update() {
 }
 
 update_x-ui() {
-    # Optional version argument: `update.sh v3.13.1-xrpanel` (or
-    # 3.13.1). Previously the argument was accepted and
+    # Optional version argument: `update.sh v3.14.0-xrpanel` (or
+    # 3.14.0). Previously the argument was accepted and
     # silently ignored, updating to latest instead of the asked version.
     local requested_tag="${1:-}"
     local parent_dir
@@ -1139,7 +1219,7 @@ update_x-ui() {
         if [[ "${tag_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             tag_version="v${tag_version}-xrpanel"
         elif [[ ! "${tag_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-xrpanel)?$ ]]; then
-            _fail "ERROR: Invalid version argument '${requested_tag}'; use e.g. v3.13.1-xrpanel or 3.13.1."
+            _fail "ERROR: Invalid version argument '${requested_tag}'; use e.g. v3.14.0-xrpanel or 3.14.0."
         fi
         echo -e "${green}Using requested update tag: ${tag_version}${plain}"
     elif [[ -n "${XUI_UPDATE_TAG}" ]]; then
@@ -1166,7 +1246,7 @@ update_x-ui() {
     # XUI_UPDATE_TAG, or the latest-release lookup).
     if true; then
         if [[ ! "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-xrpanel)?$ ]]; then
-            _fail "ERROR: Invalid target version '${tag_version}'; use e.g. v3.13.1-xrpanel or 3.13.1."
+            _fail "ERROR: Invalid target version '${tag_version}'; use e.g. v3.14.0-xrpanel or 3.14.0."
         fi
         _tag_numeric="${tag_version#v}"
         _tag_numeric="${_tag_numeric%-xrpanel}"
@@ -1242,6 +1322,10 @@ update_x-ui() {
         rm -rf "${staging_dir}"
         _fail "ERROR: Staged x-ui binary does not run on this machine; the current installation is untouched."
     fi
+    if ! probe_staged_cores "${staging_dir}/x-ui"; then
+        rm -rf "${staging_dir}"
+        _fail "ERROR: Staged core probe failed; the current installation is untouched."
+    fi
     # ARM naming: the panel maps GOARCH=arm to "arm32" for Xray; mtg keeps "arm".
     if [[ "${arch_name}" == "armv5" || "${arch_name}" == "armv6" || "${arch_name}" == "armv7" ]]; then
         mv "${staging_dir}/x-ui/bin/xray-linux-${arch_name}" "${staging_dir}/x-ui/bin/xray-linux-arm32" || { rm -rf "${staging_dir}"; _fail "ERROR: Failed to rename the Xray binary for ARM."; }
@@ -1296,7 +1380,11 @@ update_x-ui() {
         _fail "ERROR: x-ui service is still running after stop; refusing to replace files under a live panel. The current installation is untouched."
     fi
     update_stage="stopped"
-    write_update_journal
+    if ! write_update_journal; then
+        rm -rf "${staging_dir}"
+        if [[ $release == "alpine" ]]; then rc-service x-ui start > /dev/null 2>&1; else systemctl start x-ui > /dev/null 2>&1; fi
+        _fail "ERROR: Could not write the update journal; aborting with the current installation untouched and restarted."
+    fi
     # Back up DB + unit/env/drop-ins before anything is replaced. On
     # failure, restart the old panel and abort -- never update without
     # a backup.
@@ -1311,7 +1399,7 @@ update_x-ui() {
         clear_update_journal
         exit 1
     fi
-    write_update_journal
+    journal_or_rollback "stopped"
     # Kill leftover mtg/tuic sidecars; the new panel respawns clean ones.
     pkill -f 'mtg-linux-[^ ]* run ' > /dev/null 2>&1 || true
     pkill -f 'tuic-server.*-c .*bin/tuic/tuic_[0-9]+\.json' > /dev/null 2>&1 || true
@@ -1320,8 +1408,7 @@ update_x-ui() {
     # rollback/manual recovery), staged folder moves into place. Both
     # are renames on the same filesystem; the journal records the stage
     # so a power loss between them is recovered on the next run.
-    update_stage="swapping"
-    write_update_journal
+    journal_or_rollback "swapping"
     if ! mv "${xui_folder}" "${update_backup_dir}/old-folder"; then
         rm -rf "${staging_dir}"
         fail_with_rollback "Could not move the current installation into the backup."
@@ -1331,8 +1418,7 @@ update_x-ui() {
         fail_with_rollback "Could not move the new installation into place."
     fi
     rmdir "${staging_dir}" 2> /dev/null || rm -rf "${staging_dir}"
-    update_stage="replaced"
-    write_update_journal
+    journal_or_rollback "replaced"
     cd "${xui_folder}" || fail_with_rollback "Could not enter ${xui_folder}."
 
     # Restore custom bin/ files the release does not ship (hand-placed
@@ -1375,8 +1461,7 @@ update_x-ui() {
     # Finish the schema/data migrations before the service starts, so the service and
     # config_after_update's CLI calls never run them on the same database at once (#6728).
     echo -e "${green}Migrating database...${plain}"
-    update_stage="migrated"
-    write_update_journal
+    journal_or_rollback "migrated"
     if ! "${xui_folder}/x-ui" migrate; then
         fail_with_rollback "Database migration with the new binary failed."
     fi
@@ -1392,8 +1477,7 @@ update_x-ui() {
         chown root:root "${xui_initd_path}" > /dev/null 2>&1
         rc-update add x-ui > /dev/null 2>&1 || fail_with_rollback "Failed to enable the x-ui service (rc-update add)."
         rc-service x-ui start > /dev/null 2>&1 || fail_with_rollback "Failed to start the x-ui service."
-        update_stage="started"
-        write_update_journal
+        journal_or_rollback "started"
     else
         if [ -f "x-ui.service" ]; then
             echo -e "${green}Installing systemd unit...${plain}"
@@ -1454,12 +1538,10 @@ update_x-ui() {
         systemctl daemon-reload > /dev/null 2>&1 || fail_with_rollback "systemctl daemon-reload failed."
         systemctl enable x-ui > /dev/null 2>&1 || fail_with_rollback "Failed to enable the x-ui service."
         systemctl start x-ui > /dev/null 2>&1 || fail_with_rollback "Failed to start the x-ui service."
-        update_stage="started"
-        write_update_journal
+        journal_or_rollback "started"
     fi
 
-    update_stage="configured"
-    write_update_journal
+    journal_or_rollback "configured"
     if ! config_after_update; then
         fail_with_rollback "Post-update configuration failed."
     fi
