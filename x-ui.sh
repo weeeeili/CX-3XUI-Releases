@@ -351,6 +351,14 @@ update() {
     local tag
     tag="$(resolve_latest_tag)" || { LOGE "Failed to resolve the latest release tag."; return 1; }
     if run_release_script "${tag}" "update.sh" "${tag}"; then
+        # update.sh health-checks before exiting 0; read the state
+        # back here too so a service that died right after is not
+        # reported as a completed update.
+        check_status
+        if [[ $? != 0 ]]; then
+            LOGE "Update script reported success but the panel is not installed/running; check 'x-ui status' and the update backup under the DB folder."
+            return 1
+        fi
         LOGI "Update is complete, Panel has automatically restarted "
         if [[ $# == 0 ]]; then
             before_show_menu
@@ -406,7 +414,7 @@ replace_xui_script() {
 
 # The menu must match the installed panel, so update it from that release's
 # tag only -- never fall back to main, whose menu may not match this binary.
-# XRPanel tags look like v3.13.1-xrpanel while the binary reports 3.13.1,
+# XRPanel tags look like v3.14.0-xrpanel while the binary reports 3.14.0,
 # so probe the -xrpanel tag first, then the plain tag.
 installed_script_url() {
     local ver ref
@@ -438,7 +446,8 @@ replace_xui_script_verified() {
     for ref in "v${ver}-xrpanel" "v${ver}"; do
         if download_verified_release_script "${ref}" "x-ui.sh" "$temp_file"; then
             if mv -f "$temp_file" /usr/bin/x-ui; then
-                chmod +x /usr/bin/x-ui
+                chmod +x /usr/bin/x-ui || return 1
+                bash -n /usr/bin/x-ui || return 1
                 return 0
             fi
             rm -f "$temp_file"
@@ -463,8 +472,15 @@ update_menu() {
     fi
 
     if replace_xui_script_verified; then
-        chmod +x ${xui_folder}/x-ui.sh
-        echo -e "${green}Update successful. The panel has automatically restarted.${plain}"
+        if ! chmod +x "${xui_folder}/x-ui.sh" /usr/bin/x-ui || ! bash -n /usr/bin/x-ui; then
+            echo -e "${red}Menu script was replaced but is not executable/valid; check /usr/bin/x-ui.${plain}"
+            return 1
+        fi
+        # Only the menu script changed; the panel was NOT restarted
+        # and does not need to be. Claiming a restart that never
+        # happened sent operators looking for a downtime that
+        # never occurred (and masked real restart failures).
+        echo -e "${green}Menu updated successfully. The panel itself was not restarted (no restart needed for a menu update).${plain}"
         exit 0
     else
         echo -e "${red}Failed to update the menu.${plain}"
@@ -473,7 +489,7 @@ update_menu() {
 }
 
 legacy_version() {
-    echo -n "Enter the panel version (like 3.13.1):"
+    echo -n "Enter the panel version (like 3.14.0):"
     if ! read -r tag_version; then
         echo "No input (EOF). Exiting." >&2
         exit 1
@@ -483,14 +499,14 @@ legacy_version() {
         echo "Panel version cannot be empty. Exiting."
         exit 1
     fi
-    # Accept 3.13.1, v3.13.1, 3.13.1-xrpanel or v3.13.1-xrpanel.
+    # Accept 3.14.0, v3.14.0, 3.14.0-xrpanel or v3.14.0-xrpanel.
     # Anything else (including other suffixes) is rejected outright --
     # the value ends up in a URL and a command argument, and is never
     # eval'd. The floor matches install.sh/update.sh and the panel
     # picker: at/below v3.11.23 there is no verified script asset.
     local version_input="${tag_version#v}"
     if [[ ! "$version_input" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-xrpanel)?$ ]]; then
-        LOGE "Invalid panel version: ${tag_version} (use e.g. 3.13.1 or v3.13.1-xrpanel)"
+        LOGE "Invalid panel version: ${tag_version} (use e.g. 3.14.0 or v3.14.0-xrpanel)"
         exit 1
     fi
     local version_numeric="${version_input%-xrpanel}"
@@ -524,12 +540,6 @@ legacy_version() {
     fi
 }
 
-# Function to handle the deletion of the script file
-delete_script() {
-    rm "$0" # Remove the script file itself
-    exit 1
-}
-
 xui_env_file_path() {
     case "${release}" in
         ubuntu | debian | armbian)
@@ -554,22 +564,36 @@ uninstall() {
     fi
     acquire_maintenance_lock || return 1
 
+    # Every step is checked and residue is verified at the end:
+    # the old uninstall ignored every failure, printed "Uninstalled
+    # Successfully" regardless, and then exited 1 via delete_script.
+    local failures=()
+    note_fail() { failures+=("$1"); LOGE "Uninstall step failed: $1"; }
+
     if [[ $release == "alpine" ]]; then
-        rc-service x-ui stop
-        rc-update del x-ui
-        rm /etc/init.d/x-ui -f
+        rc-service x-ui stop > /dev/null 2>&1
+        if rc-service x-ui status > /dev/null 2>&1; then
+            note_fail "x-ui service is still running after stop; aborting before deleting files under a live panel"
+            return 1
+        fi
+        rc-update del x-ui > /dev/null 2>&1 || note_fail "rc-update del x-ui"
+        rm -f /etc/init.d/x-ui || note_fail "remove /etc/init.d/x-ui"
     else
-        systemctl stop x-ui
-        systemctl disable x-ui
-        rm ${xui_service}/x-ui.service -f
+        systemctl stop x-ui > /dev/null 2>&1
+        if systemctl is-active --quiet x-ui; then
+            note_fail "x-ui service is still running after stop; aborting before deleting files under a live panel"
+            return 1
+        fi
+        systemctl disable x-ui > /dev/null 2>&1 || note_fail "systemctl disable x-ui"
+        rm -f "${xui_service}/x-ui.service" || note_fail "remove ${xui_service}/x-ui.service"
         # The sandbox drop-in generated by install.sh/update.sh lives beside the
         # unit; leaving it behind would keep an empty x-ui.service.d around and
         # silently re-apply on a later install of another unit of the same name.
         # Local drop-ins the operator added go with it, which is what an
         # uninstall is expected to do.
-        rm -rf -- "${xui_service}/x-ui.service.d"
-        systemctl daemon-reload
-        systemctl reset-failed
+        rm -rf -- "${xui_service}/x-ui.service.d" || note_fail "remove ${xui_service}/x-ui.service.d"
+        systemctl daemon-reload > /dev/null 2>&1 || note_fail "systemctl daemon-reload"
+        systemctl reset-failed > /dev/null 2>&1 || true
     fi
 
     local panel_used_postgres="false"
@@ -584,25 +608,44 @@ uninstall() {
     pkill -f 'tuic-server.*-c .*bin/tuic/tuic_[0-9]+\.json' > /dev/null 2>&1 || true
     pkill -f "${xui_folder}/bin/xray" > /dev/null 2>&1 || true
 
-    rm /etc/x-ui/ -rf
-    rm ${xui_folder}/ -rf
-    rm -f "$db_env_file"
+    rm -rf -- /etc/x-ui || note_fail "remove /etc/x-ui"
+    rm -rf -- "${xui_folder}" || note_fail "remove ${xui_folder}"
+    rm -f "$db_env_file" || note_fail "remove $db_env_file"
     # Residue the old uninstall left behind: logs, issued certificates
     # (private keys!), acme.sh + its renewal cron, fail2ban jail.
-    rm -rf -- "${log_folder:-/var/log/x-ui}"
-    rm -rf -- /root/cert
+    rm -rf -- "${log_folder:-/var/log/x-ui}" || note_fail "remove ${log_folder:-/var/log/x-ui}"
+    rm -rf -- /root/cert || note_fail "remove /root/cert"
     if command -v crontab > /dev/null 2>&1; then
         crontab -l 2> /dev/null | grep -v 'acme.sh' | crontab - 2> /dev/null || true
     fi
-    rm -rf -- ~/.acme.sh
-    rm -f /etc/fail2ban/jail.d/x-ui.conf /etc/fail2ban/jail.d/3x-ipl.conf /etc/fail2ban/filter.d/3x-ipl.conf
+    rm -rf -- ~/.acme.sh || note_fail "remove ~/.acme.sh"
+    rm -f /etc/fail2ban/jail.d/x-ui.conf /etc/fail2ban/jail.d/3x-ipl.conf /etc/fail2ban/filter.d/3x-ipl.conf || note_fail "remove fail2ban jail/filter"
     if command -v fail2ban-client > /dev/null 2>&1; then
         fail2ban-client reload > /dev/null 2>&1 || true
     fi
-    rm -f /usr/bin/x-ui
+    rm -f /usr/bin/x-ui || note_fail "remove /usr/bin/x-ui"
 
     if [[ "$panel_used_postgres" == "true" ]] && postgresql_installed; then
-        purge_postgresql
+        purge_postgresql || note_fail "purge PostgreSQL"
+    fi
+
+    # Verify residue is actually gone before claiming success.
+    local residue
+    for residue in "${xui_folder}" /etc/x-ui /usr/bin/x-ui "${xui_service}/x-ui.service" "$db_env_file"; do
+        if [[ -e "${residue}" ]]; then
+            note_fail "residue still present: ${residue}"
+        fi
+    done
+
+    if [[ ${#failures[@]} -gt 0 ]]; then
+        echo ""
+        LOGE "Uninstall incomplete; ${#failures[@]} step(s) failed:"
+        local f
+        for f in "${failures[@]}"; do
+            echo -e "  - ${f}"
+        done
+        echo "Remove the remaining items manually, then re-run uninstall if needed."
+        exit 1
     fi
 
     echo ""
@@ -610,9 +653,10 @@ uninstall() {
     echo "If you need to install this panel again, you can use below command:"
     echo -e "${green}Download install.sh + install.sh.sha256 from the latest release, verify the checksum, then run it.${plain}"
     echo ""
-    # Trap the SIGTERM signal
-    trap delete_script SIGTERM
-    delete_script
+    # Remove this script itself (already deleted above when run as
+    # /usr/bin/x-ui) and exit 0: success must not exit non-zero.
+    rm -f "$0" 2> /dev/null || true
+    exit 0
 }
 
 reset_user() {
