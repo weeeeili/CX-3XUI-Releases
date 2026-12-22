@@ -1,4 +1,11 @@
 #!/bin/bash
+# H15: pipefail so a failed curl/apt/... on the left of a pipeline is
+# not masked by the last command succeeding. Deliberately NOT
+# `set -e`: this is an interactive/best-effort script (menus, probes
+# whose failure is an expected answer, explicit checks + traps
+# everywhere) — a global set -e would exit mid-menu on the first
+# expected failure. Critical paths check their results explicitly.
+set -o pipefail
 
 red='\033[0;31m'
 green='\033[0;32m'
@@ -172,7 +179,7 @@ download_and_run_script() {
     shift 2
     local script_file rc
     script_file="$(mktemp /tmp/x-ui-remote-script.XXXXXX)" || return 1
-    if ! curl -fsSL --retry 3 --connect-timeout 15 -o "${script_file}" "${url}"; then
+    if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "${script_file}" "${url}"; then
         LOGE "Failed to download ${url}"
         rm -f "${script_file}"
         return 1
@@ -1842,7 +1849,7 @@ update_geofiles() {
         # update fails safe; just run it again.)
         # -z (against the live file, not the temp file) skips the download
         # (server answers 304) when the local copy is already current.
-        http_code=$(curl -sSfLRo "$temp_file" -z "$dest" -w '%{http_code}' \
+        http_code=$(curl -sSfLR --retry 3 --connect-timeout 15 --max-time 300 -o "$temp_file" -z "$dest" -w '%{http_code}' \
             "https://raw.githubusercontent.com/${dat_source}/release/${remote_file}.dat")
         if [[ $? -ne 0 ]]; then
             echo -e "${red}${dat}.dat: download failed${plain}"
@@ -1855,7 +1862,7 @@ update_geofiles() {
             echo -e "${red}${dat}.dat: downloaded file is empty${plain}"
             rm -f "$temp_file" "$sums_file"
             failed=1
-        elif ! curl -sSfLRo "$sums_file" "https://raw.githubusercontent.com/${dat_source}/release/${remote_file}.dat.sha256sum"; then
+        elif ! curl -sSfLR --retry 3 --connect-timeout 15 --max-time 120 -o "$sums_file" "https://raw.githubusercontent.com/${dat_source}/release/${remote_file}.dat.sha256sum"; then
             echo -e "${red}${dat}.dat: checksum download failed; keeping the current file${plain}"
             rm -f "$temp_file" "$sums_file"
             failed=1
