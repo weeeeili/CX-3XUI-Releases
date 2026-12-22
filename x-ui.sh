@@ -225,6 +225,130 @@ resolve_latest_tag() {
     printf '%s\n' "${tag}"
 }
 
+# --- Release signature verification (item 85) -------------------------
+# The .sha256 sidecar is same-source: whoever can replace an asset can
+# replace its sidecar. Signed releases additionally publish
+# checksums.txt (a manifest over all 22 base assets, header-bound to
+# the release tag) plus exactly one signature asset:
+# checksums.txt.cosign.bundle (cosign key or CI keyless) or
+# checksums.txt.minisig (minisign). This verifies, in order: manifest
+# header == requested tag, manifest lists 22 assets, the downloaded
+# asset's hash matches the manifest, and the signature over the
+# manifest verifies against the configured trust anchor:
+#   cosign keyless (default): certificate identity
+#     https://github.com/<owner>/<XR_SOURCE_REPO_NAME:-CX-3XUI>/.github/workflows/release.yml@refs/tags/<tag>
+#     issuer https://token.actions.githubusercontent.com
+#     (override: XR_COSIGN_CERTIFICATE_IDENTITY[_REGEXP],
+#      XR_COSIGN_OIDC_ISSUER, XR_SOURCE_REPO_NAME)
+#   cosign key: XR_COSIGN_PUBLIC_KEY_FILE=<public key file>
+#   minisign:   XR_MINISIGN_PUBLIC_KEY=<base64 public key>
+# Outcomes are never blurred:
+#   * no manifest/signature assets: UNSIGNED release — loud warning,
+#     proceed on the sidecar checksum only (old releases);
+#   * signature present but cosign/minisign or its trust anchor is
+#     unavailable: loud NOT VERIFIED warning, proceed on checksum;
+#   * XR_REQUIRE_RELEASE_SIGNATURE=1 turns both of the above into a
+#     refusal;
+#   * manifest/signature inconsistent, hash mismatch, or a signature
+#     that fails verification: always refuse (return 1).
+# verify_release_signature <release-base-url> <tag> <asset> <local-file>
+verify_release_signature() {
+    local base="$1" tag="$2" asset="$3" file="$4"
+    local tmp code name header expected actual lines identity issuer trusted
+    local not_verified_reason=""
+    tmp=$(mktemp -d) || return 1
+    for name in checksums.txt checksums.txt.cosign.bundle checksums.txt.minisig; do
+        code=$(${curl_bin:-curl} -sL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 120 -o "$tmp/$name" -w '%{http_code}' "$base/$name" 2> /dev/null)
+        if [[ "$code" == "404" ]]; then
+            rm -f "$tmp/$name"
+        elif [[ "$code" != "200" || ! -s "$tmp/$name" ]]; then
+            echo -e "${red}Failed to download $name for $tag (HTTP ${code:-none}); cannot tell whether this release is signed, refusing.${plain}" >&2
+            rm -rf "$tmp"
+            return 1
+        fi
+    done
+    if [[ ! -f "$tmp/checksums.txt" && ! -f "$tmp/checksums.txt.cosign.bundle" && ! -f "$tmp/checksums.txt.minisig" ]]; then
+        rm -rf "$tmp"
+        if [[ "${XR_REQUIRE_RELEASE_SIGNATURE:-}" == "1" ]]; then
+            echo -e "${red}Release $tag is UNSIGNED (no checksums.txt/signature asset) and XR_REQUIRE_RELEASE_SIGNATURE=1; refusing.${plain}" >&2
+            return 1
+        fi
+        echo -e "${yellow}WARNING: release $tag is UNSIGNED (no checksums.txt/signature asset); proceeding on the same-source .sha256 checksum only. This is not signature verification.${plain}" >&2
+        return 0
+    fi
+    if [[ ! -f "$tmp/checksums.txt" ]] \
+        || { [[ -f "$tmp/checksums.txt.cosign.bundle" ]] && [[ -f "$tmp/checksums.txt.minisig" ]]; } \
+        || { [[ ! -f "$tmp/checksums.txt.cosign.bundle" ]] && [[ ! -f "$tmp/checksums.txt.minisig" ]]; }; then
+        echo -e "${red}Release $tag has an inconsistent signature asset set (want checksums.txt plus exactly one of checksums.txt.cosign.bundle / checksums.txt.minisig); refusing.${plain}" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    header=$(head -n 1 "$tmp/checksums.txt")
+    lines=$(grep -vc '^#' "$tmp/checksums.txt")
+    expected=$(awk -v a="$asset" '$2 == a {print $1}' "$tmp/checksums.txt")
+    actual=$(sha256sum "$file" 2> /dev/null | awk '{print $1}')
+    if [[ "$header" != "# xrpanel-release $tag" || "$lines" != "22" \
+        || ! "$expected" =~ ^[0-9a-f]{64}$ || "$expected" != "$actual" ]]; then
+        echo -e "${red}Signed manifest checksums.txt does not match $asset for $tag (header/asset-count/hash); refusing.${plain}" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    if [[ -f "$tmp/checksums.txt.cosign.bundle" ]]; then
+        if ! command -v cosign > /dev/null 2>&1; then
+            not_verified_reason="cosign is not installed"
+        elif [[ -n "${XR_COSIGN_PUBLIC_KEY_FILE:-}" ]]; then
+            if cosign verify-blob --key "$XR_COSIGN_PUBLIC_KEY_FILE" --bundle "$tmp/checksums.txt.cosign.bundle" "$tmp/checksums.txt" > /dev/null 2>&1; then
+                echo -e "${green}Release signature verified (cosign key): checksums.txt covers $asset ($tag).${plain}"
+                rm -rf "$tmp"
+                return 0
+            fi
+            echo -e "${red}Release signature verification FAILED (cosign key) for $tag; refusing.${plain}" >&2
+            rm -rf "$tmp"
+            return 1
+        else
+            identity="${XR_COSIGN_CERTIFICATE_IDENTITY:-https://github.com/${XUI_REPO_OWNER}/${XR_SOURCE_REPO_NAME:-CX-3XUI}/.github/workflows/release.yml@refs/tags/${tag}}"
+            issuer="${XR_COSIGN_OIDC_ISSUER:-https://token.actions.githubusercontent.com}"
+            if [[ -n "${XR_COSIGN_CERTIFICATE_IDENTITY_REGEXP:-}" ]]; then
+                if cosign verify-blob --bundle "$tmp/checksums.txt.cosign.bundle" --certificate-identity-regexp "$XR_COSIGN_CERTIFICATE_IDENTITY_REGEXP" --certificate-oidc-issuer "$issuer" "$tmp/checksums.txt" > /dev/null 2>&1; then
+                    echo -e "${green}Release signature verified (cosign keyless): checksums.txt covers $asset ($tag).${plain}"
+                    rm -rf "$tmp"
+                    return 0
+                fi
+            elif cosign verify-blob --bundle "$tmp/checksums.txt.cosign.bundle" --certificate-identity "$identity" --certificate-oidc-issuer "$issuer" "$tmp/checksums.txt" > /dev/null 2>&1; then
+                echo -e "${green}Release signature verified (cosign keyless, $identity): checksums.txt covers $asset ($tag).${plain}"
+                rm -rf "$tmp"
+                return 0
+            fi
+            echo -e "${red}Release signature verification FAILED (cosign keyless, expected identity $identity) for $tag; refusing. If this release was signed with a local cosign key, set XR_COSIGN_PUBLIC_KEY_FILE to its public key.${plain}" >&2
+            rm -rf "$tmp"
+            return 1
+        fi
+    else
+        if ! command -v minisign > /dev/null 2>&1; then
+            not_verified_reason="minisign is not installed"
+        elif [[ -z "${XR_MINISIGN_PUBLIC_KEY:-}" ]]; then
+            not_verified_reason="XR_MINISIGN_PUBLIC_KEY is not set"
+        else
+            trusted=$(minisign -V -Q -m "$tmp/checksums.txt" -x "$tmp/checksums.txt.minisig" -P "$XR_MINISIGN_PUBLIC_KEY" 2> /dev/null)
+            if [[ $? -ne 0 || "$trusted" != *"$tag"* ]]; then
+                echo -e "${red}Release signature verification FAILED (minisign) for $tag; refusing.${plain}" >&2
+                rm -rf "$tmp"
+                return 1
+            fi
+            echo -e "${green}Release signature verified (minisign): checksums.txt covers $asset ($tag).${plain}"
+            rm -rf "$tmp"
+            return 0
+        fi
+    fi
+    rm -rf "$tmp"
+    if [[ "${XR_REQUIRE_RELEASE_SIGNATURE:-}" == "1" ]]; then
+        echo -e "${red}Release $tag is signed but the signature cannot be verified here ($not_verified_reason) and XR_REQUIRE_RELEASE_SIGNATURE=1; refusing.${plain}" >&2
+        return 1
+    fi
+    echo -e "${yellow}WARNING: release $tag carries a signature asset but it was NOT verified here ($not_verified_reason); proceeding on the .sha256 checksum + signed-manifest hash only. Install the verifier / set the trust anchor, or XR_REQUIRE_RELEASE_SIGNATURE=1 to refuse unverifiable signatures.${plain}" >&2
+    return 0
+}
+
 # download_verified_release_script <tag> <asset-name> <dest>
 download_verified_release_script() {
     local tag="$1" asset="$2" dest="$3"
@@ -244,6 +368,13 @@ download_verified_release_script() {
     rm -f "${dest}.sha256"
     if [[ ! "${expected}" =~ ^[0-9a-f]{64}$ || "${expected}" != "${actual}" ]]; then
         LOGE "Checksum mismatch for ${asset} (${tag}): expected ${expected:-<none>}, got ${actual:-<none>}; refusing to run it."
+        rm -f "${dest}"
+        return 1
+    fi
+    # Signature layer (item 85): the script about to run as root must
+    # also match the signed manifest when the release carries one.
+    if ! verify_release_signature "${base}" "${tag}" "${asset}" "${dest}"; then
+        LOGE "Release signature check refused ${asset} (${tag}); refusing to run it."
         rm -f "${dest}"
         return 1
     fi
@@ -311,7 +442,11 @@ acquire_maintenance_lock() {
     if ! mkdir "${lock_d}" 2> /dev/null; then
         owner="$(cat "${lock_d}/pid" 2> /dev/null)"
         if [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2> /dev/null; then
-            rm -rf "${lock_d}"
+            # Atomic reclaim via rename (rm -rf raced two reclaimers
+            # and could delete the new owner's lock).
+            if mv "${lock_d}" "${lock_d}.stale.$$" 2> /dev/null; then
+                rm -rf "${lock_d}.stale.$$"
+            fi
             mkdir "${lock_d}" 2> /dev/null || { LOGE "Another maintenance operation is in progress."; return 1; }
         else
             LOGE "Another maintenance operation (backup, import, install or update) is in progress; wait for it to finish and retry."
@@ -319,7 +454,7 @@ acquire_maintenance_lock() {
         fi
     fi
     echo $$ > "${lock_d}/pid"
-    trap 'rm -rf "${XUI_DB_FOLDER:-/etc/x-ui}/.x-ui-maintenance.lock.d"' EXIT
+    trap '[[ "$(cat "${XUI_DB_FOLDER:-/etc/x-ui}/.x-ui-maintenance.lock.d/pid" 2> /dev/null)" == "$$" ]] && rm -rf "${XUI_DB_FOLDER:-/etc/x-ui}/.x-ui-maintenance.lock.d"' EXIT
     return 0
 }
 
@@ -376,9 +511,9 @@ replace_xui_script() {
 
     rm -f "$temp_file"
     if [[ "$use_if_modified_since" == "true" ]]; then
-        curl -fLRo "$temp_file" -z /usr/bin/x-ui "$url"
+        curl -fLR --retry 3 --connect-timeout 15 --max-time 300 -o "$temp_file" -z /usr/bin/x-ui "$url"
     else
-        curl -fLRo "$temp_file" "$url"
+        curl -fLR --retry 3 --connect-timeout 15 --max-time 300 -o "$temp_file" "$url"
     fi
     if [[ $? != 0 ]]; then
         rm -f "$temp_file"
@@ -414,7 +549,7 @@ replace_xui_script() {
 
 # The menu must match the installed panel, so update it from that release's
 # tag only -- never fall back to main, whose menu may not match this binary.
-# XRPanel tags look like v3.14.0-xrpanel while the binary reports 3.14.0,
+# XRPanel tags look like v3.15.0-xrpanel while the binary reports 3.15.0,
 # so probe the -xrpanel tag first, then the plain tag.
 installed_script_url() {
     local ver ref
@@ -424,7 +559,7 @@ installed_script_url() {
         return 1
     fi
     for ref in "v${ver}-xrpanel" "v${ver}"; do
-        if curl -fsIL -o /dev/null "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${ref}/x-ui.sh"; then
+        if curl -fsIL --retry 3 --connect-timeout 15 --max-time 60 -o /dev/null "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${ref}/x-ui.sh"; then
             echo "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${ref}/x-ui.sh"
             return 0
         fi
@@ -489,7 +624,7 @@ update_menu() {
 }
 
 legacy_version() {
-    echo -n "Enter the panel version (like 3.14.0):"
+    echo -n "Enter the panel version (like 3.15.0):"
     if ! read -r tag_version; then
         echo "No input (EOF). Exiting." >&2
         exit 1
@@ -499,14 +634,14 @@ legacy_version() {
         echo "Panel version cannot be empty. Exiting."
         exit 1
     fi
-    # Accept 3.14.0, v3.14.0, 3.14.0-xrpanel or v3.14.0-xrpanel.
+    # Accept 3.15.0, v3.15.0, 3.15.0-xrpanel or v3.15.0-xrpanel.
     # Anything else (including other suffixes) is rejected outright --
     # the value ends up in a URL and a command argument, and is never
     # eval'd. The floor matches install.sh/update.sh and the panel
     # picker: at/below v3.11.23 there is no verified script asset.
     local version_input="${tag_version#v}"
     if [[ ! "$version_input" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-xrpanel)?$ ]]; then
-        LOGE "Invalid panel version: ${tag_version} (use e.g. 3.14.0 or v3.14.0-xrpanel)"
+        LOGE "Invalid panel version: ${tag_version} (use e.g. 3.15.0 or v3.15.0-xrpanel)"
         exit 1
     fi
     local version_numeric="${version_input%-xrpanel}"
@@ -524,7 +659,7 @@ legacy_version() {
         candidates=("v${version_input}-xrpanel" "v${version_input}")
     fi
     for ref in "${candidates[@]}"; do
-        if curl -fsIL -o /dev/null --retry 3 --connect-timeout 15 --max-time 60 "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${ref}/install.sh"; then
+        if curl -fsIL --retry 3 --connect-timeout 15 --max-time 60 -o /dev/null --retry 3 --connect-timeout 15 --max-time 60 "https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/download/${ref}/install.sh"; then
             resolved_ref="$ref"
             break
         fi
