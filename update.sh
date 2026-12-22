@@ -1,4 +1,11 @@
 #!/bin/bash
+# H15: pipefail so a failed curl/apt/... on the left of a pipeline is
+# not masked by the last command succeeding. Deliberately NOT
+# `set -e`: this is an interactive/best-effort script (menus, probes
+# whose failure is an expected answer, explicit checks + traps
+# everywhere) — a global set -e would exit mid-menu on the first
+# expected failure. Critical paths check their results explicitly.
+set -o pipefail
 
 red='\033[0;31m'
 green='\033[0;32m'
@@ -667,7 +674,7 @@ _install_xui_service_unit() {
 wait_for_release_asset() {
     local url="$1" code waited=0
     while true; do
-        code=$(${curl_bin} -sIL --retry 3 --connect-timeout 15 -o /dev/null -w '%{http_code}' "$url" 2> /dev/null)
+        code=$(${curl_bin} -sIL --retry 3 --connect-timeout 15 --max-time 60 -o /dev/null -w '%{http_code}' "$url" 2> /dev/null)
         [[ "$code" == "200" ]] && return 0
         if [[ "$code" != "404" || $waited -ge 360 ]]; then
             _fail "ERROR: Release asset not available: ${url} (HTTP ${code})"
@@ -682,7 +689,7 @@ require_repo_files() {
     shift
     [[ "${ref}" == "main" ]] && return 0
     for name in "$@"; do
-        status=$(${curl_bin} -sIL --retry 3 --connect-timeout 15 -o /dev/null -w '%{http_code}' "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${ref}/${name}")
+        status=$(${curl_bin} -sIL --retry 3 --connect-timeout 15 --max-time 60 -o /dev/null -w '%{http_code}' "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${ref}/${name}")
         if [[ "${status}" != "200" ]]; then
             _fail "ERROR: ${name} is not available for ${ref} (HTTP ${status}). Update to a release that ships it. The current installation is untouched."
         fi
