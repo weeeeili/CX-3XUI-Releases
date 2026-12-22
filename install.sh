@@ -11,6 +11,12 @@ plain='\033[0m'
 # One-click install (after publishing) -- download to a file first, never
 # pipe curl into a shell:
 #   curl -fsSL https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest/download/install.sh -o /tmp/xrpanel-install.sh && curl -fsSL https://github.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/releases/latest/download/install.sh.sha256 -o /tmp/xrpanel-install.sh.sha256 && (cd /tmp && sha256sum -c xrpanel-install.sh.sha256) && bash /tmp/xrpanel-install.sh
+# Signed releases also publish checksums.txt + a signature asset
+# (checksums.txt.cosign.bundle / .minisig); this installer verifies
+# the tarball against that signed manifest (see
+# XRPanel-RELEASE-SIGNING.md; XR_REQUIRE_RELEASE_SIGNATURE=1 refuses
+# unsigned/unverifiable releases). To verify install.sh itself before
+# running it, check it against the same signed manifest manually.
 # The release tarball (x-ui-linux-<arch>.tar.gz, plus a .sha256 sidecar)
 # ships x-ui.sh and the service files inside it, all from the same fork
 # repo and tag, so a fork install never mixes in upstream files. Only
@@ -94,7 +100,9 @@ install_done=0
 _install_cleanup_transient() {
     [[ -n "${install_staging_dir}" ]] && rm -rf "${install_staging_dir}"
     [[ -n "${install_archive_file}" ]] && rm -f "${install_archive_file}"
-    [[ -n "${install_lock_dir}" ]] && rm -rf "${install_lock_dir}"
+    if [[ -n "${install_lock_dir}" && "$(cat "${install_lock_dir}/pid" 2> /dev/null)" == "$$" ]]; then
+        rm -rf "${install_lock_dir}"
+    fi
     install_staging_dir="" install_archive_file="" install_lock_dir=""
 }
 
@@ -283,6 +291,73 @@ gen_random_string() {
         | head -c "$length"
 }
 
+# load_xui_env sources the service env file so XUI_DB_TYPE/XUI_DB_DSN/
+# XUI_DB_FOLDER from the existing installation drive the backup and
+# lock paths below. This was called at the bottom but never defined:
+# bash printed "command not found" and the install continued with
+# default paths — on a PostgreSQL or custom-folder install the
+# overwrite backup then snapshotted the wrong database (or none).
+load_xui_env() {
+    local env_file
+    env_file="$(install_env_file_path)"
+    if [[ -r "${env_file}" ]]; then
+        set -a
+        # shellcheck disable=SC1090
+        source "${env_file}"
+        set +a
+    fi
+}
+
+# _fsync_path flushes a file (or its directory) to disk where the
+# platform sync supports file arguments; plain sync otherwise.
+_fsync_path() {
+    sync "$1" 2> /dev/null || sync 2> /dev/null || true
+}
+
+# Install journal: stage + rollback locations, fsynced before the
+# swap, so a power loss mid-install is detected and rolled back on
+# the next run instead of leaving a half-swapped folder.
+install_journal_file() {
+    echo "${XUI_DB_FOLDER:-/etc/x-ui}/install-journal.env"
+}
+
+write_install_journal() {
+    local journal
+    journal="$(install_journal_file)"
+    mkdir -p "$(dirname "${journal}")" 2> /dev/null || return 1
+    {
+        printf 'stage=%s\n' "${1:-swap}"
+        printf 'old_install_backup=%s\n' "${old_install_backup:-}"
+        printf 'install_backup_dir=%s\n' "${install_backup_dir:-}"
+    } > "${journal}.tmp.$$" 2> /dev/null && chmod 600 "${journal}.tmp.$$" && _fsync_path "${journal}.tmp.$$" && mv -f "${journal}.tmp.$$" "${journal}" && _fsync_path "$(dirname "${journal}")" || {
+        rm -f "${journal}.tmp.$$"
+        echo -e "${red}ERROR: Could not write the install journal ${journal}; a power loss now would leave no recovery record.${plain}" >&2
+        return 1
+    }
+}
+
+clear_install_journal() {
+    rm -f "$(install_journal_file)"
+    _fsync_path "$(dirname "$(install_journal_file)")"
+}
+
+recover_install_journal() {
+    local journal
+    journal="$(install_journal_file)"
+    [[ -f "${journal}" ]] || return 0
+    old_install_backup="$(grep -E '^old_install_backup=' "${journal}" 2> /dev/null | tail -n 1 | cut -d= -f2-)"
+    install_backup_dir="$(grep -E '^install_backup_dir=' "${journal}" 2> /dev/null | tail -n 1 | cut -d= -f2-)"
+    if [[ -n "${old_install_backup}" && -d "${old_install_backup}" ]]; then
+        echo -e "${yellow}A previous install was interrupted (journal found); rolling back to the previous installation first.${plain}"
+        rollback_install || true
+    else
+        echo -e "${yellow}Stale install journal found with no previous installation to restore; clearing it.${plain}"
+    fi
+    old_install_backup=""
+    install_backup_dir=""
+    clear_install_journal
+}
+
 # Unified maintenance lock (same file the Go panel and update.sh flock):
 # install must not overlap a backup/import/update.
 acquire_maintenance_lock() {
@@ -302,7 +377,13 @@ acquire_maintenance_lock() {
     while ! mkdir "${lock_d}" 2> /dev/null; do
         owner="$(cat "${lock_d}/pid" 2> /dev/null)"
         if [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2> /dev/null; then
-            rm -rf "${lock_d}"
+            # Atomic reclaim: rename the stale lock aside (only one
+            # reclaimer wins the mv). rm -rf here raced: two waiters
+            # both saw the dead owner, one recreated the lock, the
+            # other deleted the NEW owner's lock.
+            if mv "${lock_d}" "${lock_d}.stale.$$" 2> /dev/null; then
+                rm -rf "${lock_d}.stale.$$"
+            fi
             continue
         fi
         if [[ "${waited}" -ge "${wait_s}" ]]; then
@@ -1994,7 +2075,7 @@ _install_xui_service_unit() {
 
     rm -f "$temp_file"
     if [[ "$source_is_url" == "true" ]]; then
-        curl -fLRo "$temp_file" "$source" > /dev/null 2>&1
+        curl -fLR --retry 3 --connect-timeout 15 --max-time 300 -o "$temp_file" "$source" > /dev/null 2>&1
     else
         cp -f "$source" "$temp_file" > /dev/null 2>&1
     fi
@@ -2072,6 +2153,130 @@ wait_for_release_asset() {
 # sidecar download or a missing sidecar (404) all abort the install: an
 # unverified archive is never installed. Releases predating the sidecar can
 # therefore no longer be installed by this script.
+# --- Release signature verification (item 85) -------------------------
+# The .sha256 sidecar is same-source: whoever can replace an asset can
+# replace its sidecar. Signed releases additionally publish
+# checksums.txt (a manifest over all 22 base assets, header-bound to
+# the release tag) plus exactly one signature asset:
+# checksums.txt.cosign.bundle (cosign key or CI keyless) or
+# checksums.txt.minisig (minisign). This verifies, in order: manifest
+# header == requested tag, manifest lists 22 assets, the downloaded
+# asset's hash matches the manifest, and the signature over the
+# manifest verifies against the configured trust anchor:
+#   cosign keyless (default): certificate identity
+#     https://github.com/<owner>/<XR_SOURCE_REPO_NAME:-CX-3XUI>/.github/workflows/release.yml@refs/tags/<tag>
+#     issuer https://token.actions.githubusercontent.com
+#     (override: XR_COSIGN_CERTIFICATE_IDENTITY[_REGEXP],
+#      XR_COSIGN_OIDC_ISSUER, XR_SOURCE_REPO_NAME)
+#   cosign key: XR_COSIGN_PUBLIC_KEY_FILE=<public key file>
+#   minisign:   XR_MINISIGN_PUBLIC_KEY=<base64 public key>
+# Outcomes are never blurred:
+#   * no manifest/signature assets: UNSIGNED release — loud warning,
+#     proceed on the sidecar checksum only (old releases);
+#   * signature present but cosign/minisign or its trust anchor is
+#     unavailable: loud NOT VERIFIED warning, proceed on checksum;
+#   * XR_REQUIRE_RELEASE_SIGNATURE=1 turns both of the above into a
+#     refusal;
+#   * manifest/signature inconsistent, hash mismatch, or a signature
+#     that fails verification: always refuse (return 1).
+# verify_release_signature <release-base-url> <tag> <asset> <local-file>
+verify_release_signature() {
+    local base="$1" tag="$2" asset="$3" file="$4"
+    local tmp code name header expected actual lines identity issuer trusted
+    local not_verified_reason=""
+    tmp=$(mktemp -d) || return 1
+    for name in checksums.txt checksums.txt.cosign.bundle checksums.txt.minisig; do
+        code=$(${curl_bin:-curl} -sL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 120 -o "$tmp/$name" -w '%{http_code}' "$base/$name" 2> /dev/null)
+        if [[ "$code" == "404" ]]; then
+            rm -f "$tmp/$name"
+        elif [[ "$code" != "200" || ! -s "$tmp/$name" ]]; then
+            echo -e "${red}Failed to download $name for $tag (HTTP ${code:-none}); cannot tell whether this release is signed, refusing.${plain}" >&2
+            rm -rf "$tmp"
+            return 1
+        fi
+    done
+    if [[ ! -f "$tmp/checksums.txt" && ! -f "$tmp/checksums.txt.cosign.bundle" && ! -f "$tmp/checksums.txt.minisig" ]]; then
+        rm -rf "$tmp"
+        if [[ "${XR_REQUIRE_RELEASE_SIGNATURE:-}" == "1" ]]; then
+            echo -e "${red}Release $tag is UNSIGNED (no checksums.txt/signature asset) and XR_REQUIRE_RELEASE_SIGNATURE=1; refusing.${plain}" >&2
+            return 1
+        fi
+        echo -e "${yellow}WARNING: release $tag is UNSIGNED (no checksums.txt/signature asset); proceeding on the same-source .sha256 checksum only. This is not signature verification.${plain}" >&2
+        return 0
+    fi
+    if [[ ! -f "$tmp/checksums.txt" ]] \
+        || { [[ -f "$tmp/checksums.txt.cosign.bundle" ]] && [[ -f "$tmp/checksums.txt.minisig" ]]; } \
+        || { [[ ! -f "$tmp/checksums.txt.cosign.bundle" ]] && [[ ! -f "$tmp/checksums.txt.minisig" ]]; }; then
+        echo -e "${red}Release $tag has an inconsistent signature asset set (want checksums.txt plus exactly one of checksums.txt.cosign.bundle / checksums.txt.minisig); refusing.${plain}" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    header=$(head -n 1 "$tmp/checksums.txt")
+    lines=$(grep -vc '^#' "$tmp/checksums.txt")
+    expected=$(awk -v a="$asset" '$2 == a {print $1}' "$tmp/checksums.txt")
+    actual=$(sha256sum "$file" 2> /dev/null | awk '{print $1}')
+    if [[ "$header" != "# xrpanel-release $tag" || "$lines" != "22" \
+        || ! "$expected" =~ ^[0-9a-f]{64}$ || "$expected" != "$actual" ]]; then
+        echo -e "${red}Signed manifest checksums.txt does not match $asset for $tag (header/asset-count/hash); refusing.${plain}" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    if [[ -f "$tmp/checksums.txt.cosign.bundle" ]]; then
+        if ! command -v cosign > /dev/null 2>&1; then
+            not_verified_reason="cosign is not installed"
+        elif [[ -n "${XR_COSIGN_PUBLIC_KEY_FILE:-}" ]]; then
+            if cosign verify-blob --key "$XR_COSIGN_PUBLIC_KEY_FILE" --bundle "$tmp/checksums.txt.cosign.bundle" "$tmp/checksums.txt" > /dev/null 2>&1; then
+                echo -e "${green}Release signature verified (cosign key): checksums.txt covers $asset ($tag).${plain}"
+                rm -rf "$tmp"
+                return 0
+            fi
+            echo -e "${red}Release signature verification FAILED (cosign key) for $tag; refusing.${plain}" >&2
+            rm -rf "$tmp"
+            return 1
+        else
+            identity="${XR_COSIGN_CERTIFICATE_IDENTITY:-https://github.com/${XUI_REPO_OWNER}/${XR_SOURCE_REPO_NAME:-CX-3XUI}/.github/workflows/release.yml@refs/tags/${tag}}"
+            issuer="${XR_COSIGN_OIDC_ISSUER:-https://token.actions.githubusercontent.com}"
+            if [[ -n "${XR_COSIGN_CERTIFICATE_IDENTITY_REGEXP:-}" ]]; then
+                if cosign verify-blob --bundle "$tmp/checksums.txt.cosign.bundle" --certificate-identity-regexp "$XR_COSIGN_CERTIFICATE_IDENTITY_REGEXP" --certificate-oidc-issuer "$issuer" "$tmp/checksums.txt" > /dev/null 2>&1; then
+                    echo -e "${green}Release signature verified (cosign keyless): checksums.txt covers $asset ($tag).${plain}"
+                    rm -rf "$tmp"
+                    return 0
+                fi
+            elif cosign verify-blob --bundle "$tmp/checksums.txt.cosign.bundle" --certificate-identity "$identity" --certificate-oidc-issuer "$issuer" "$tmp/checksums.txt" > /dev/null 2>&1; then
+                echo -e "${green}Release signature verified (cosign keyless, $identity): checksums.txt covers $asset ($tag).${plain}"
+                rm -rf "$tmp"
+                return 0
+            fi
+            echo -e "${red}Release signature verification FAILED (cosign keyless, expected identity $identity) for $tag; refusing. If this release was signed with a local cosign key, set XR_COSIGN_PUBLIC_KEY_FILE to its public key.${plain}" >&2
+            rm -rf "$tmp"
+            return 1
+        fi
+    else
+        if ! command -v minisign > /dev/null 2>&1; then
+            not_verified_reason="minisign is not installed"
+        elif [[ -z "${XR_MINISIGN_PUBLIC_KEY:-}" ]]; then
+            not_verified_reason="XR_MINISIGN_PUBLIC_KEY is not set"
+        else
+            trusted=$(minisign -V -Q -m "$tmp/checksums.txt" -x "$tmp/checksums.txt.minisig" -P "$XR_MINISIGN_PUBLIC_KEY" 2> /dev/null)
+            if [[ $? -ne 0 || "$trusted" != *"$tag"* ]]; then
+                echo -e "${red}Release signature verification FAILED (minisign) for $tag; refusing.${plain}" >&2
+                rm -rf "$tmp"
+                return 1
+            fi
+            echo -e "${green}Release signature verified (minisign): checksums.txt covers $asset ($tag).${plain}"
+            rm -rf "$tmp"
+            return 0
+        fi
+    fi
+    rm -rf "$tmp"
+    if [[ "${XR_REQUIRE_RELEASE_SIGNATURE:-}" == "1" ]]; then
+        echo -e "${red}Release $tag is signed but the signature cannot be verified here ($not_verified_reason) and XR_REQUIRE_RELEASE_SIGNATURE=1; refusing.${plain}" >&2
+        return 1
+    fi
+    echo -e "${yellow}WARNING: release $tag carries a signature asset but it was NOT verified here ($not_verified_reason); proceeding on the .sha256 checksum + signed-manifest hash only. Install the verifier / set the trust anchor, or XR_REQUIRE_RELEASE_SIGNATURE=1 to refuse unverifiable signatures.${plain}" >&2
+    return 0
+}
+
 verify_release_checksum() {
     local url="$1" file="$2" sums="$2.sha256" code expected actual
     rm -f "${sums}"
@@ -2095,6 +2300,16 @@ verify_release_checksum() {
         exit 1
     fi
     echo -e "${green}Checksum verified: ${actual}${plain}"
+    # Signature layer (item 85): url is .../download/<tag>/<asset>.
+    local rel_base rel_tag rel_asset
+    rel_asset=$(basename "${url}")
+    rel_base=${url%/*}
+    rel_tag=$(basename "${rel_base}")
+    if ! verify_release_signature "${rel_base}" "${rel_tag}" "${rel_asset}" "${file}"; then
+        rm -f "${file}"
+        echo -e "${red}Release signature check refused ${rel_asset} (${rel_tag}); not installing.${plain}"
+        exit 1
+    fi
 }
 
 # Older tags predate some of these files (x-ui.rc arrived in v2.8.4). Serving
@@ -2215,8 +2430,16 @@ rollback_install() {
     echo -e "${yellow}Rolling back to the previous installation...${plain}"
     if [[ $release == "alpine" ]]; then
         rc-service x-ui stop > /dev/null 2>&1 || true
+        if rc-service x-ui status > /dev/null 2>&1; then
+            echo -e "${red}Rollback aborted: the x-ui service is still running after stop; not replacing files under a live panel. Previous installation kept at ${old_install_backup}.${plain}" >&2
+            return 1
+        fi
     else
         systemctl stop x-ui > /dev/null 2>&1 || true
+        if systemctl is-active --quiet x-ui; then
+            echo -e "${red}Rollback aborted: the x-ui service is still running after stop; not replacing files under a live panel. Previous installation kept at ${old_install_backup}.${plain}" >&2
+            return 1
+        fi
     fi
     rm -rf "${xui_folder}" || rollback_ok=0
     if ! mv "${old_install_backup}" "${xui_folder}"; then
@@ -2247,14 +2470,18 @@ rollback_install() {
                 rollback_ok=0
             fi
         elif [[ -f "${install_backup_dir}/x-ui.db.bak" ]]; then
+            # Delete live WAL/SHM BEFORE restoring the main file: a
+            # crash between cp and cleanup otherwise left the new
+            # database's WAL to be replayed onto the restored old
+            # database on next open.
+            rm -f "${db_file}-wal" "${db_file}-shm" || rollback_ok=0
             cp -a "${install_backup_dir}/x-ui.db.bak" "${db_file}" || rollback_ok=0
             for suffix in -wal -shm; do
                 if [[ -f "${install_backup_dir}/x-ui.db.bak${suffix}" ]]; then
                     cp -a "${install_backup_dir}/x-ui.db.bak${suffix}" "${db_file}${suffix}" || rollback_ok=0
-                else
-                    rm -f "${db_file}${suffix}"
                 fi
             done
+            _fsync_path "${db_file}"
         fi
         if [[ $release == "alpine" ]]; then
             if [[ -f "${install_backup_dir}/x-ui.rc.bak" ]]; then
@@ -2449,7 +2676,7 @@ install_x-ui() {
         # There is no dev channel: only versioned XRPanel releases.
         if true; then
             # Same tag contract as update.sh and the panel picker:
-            # 3.14.0 / v3.14.0 / v3.14.0-xrpanel all mean the XRPanel
+            # 3.15.0 / v3.15.0 / v3.15.0-xrpanel all mean the XRPanel
             # release tag; anything else is refused before it can
             # reach a download URL. The floor matches the panel's
             # rollback floor: at/below v3.11.23 there is no verified
@@ -2459,7 +2686,7 @@ install_x-ui() {
             elif [[ "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
                 tag_version="${tag_version}-xrpanel"
             elif [[ ! "$tag_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-xrpanel$ ]]; then
-                echo -e "${red}Invalid version argument '${tag_version}'; use e.g. v3.14.0-xrpanel or 3.14.0. Exiting installation.${plain}"
+                echo -e "${red}Invalid version argument '${tag_version}'; use e.g. v3.15.0-xrpanel or 3.15.0. Exiting installation.${plain}"
                 exit 1
             fi
             tag_version_numeric=${tag_version#v}
@@ -2504,7 +2731,9 @@ install_x-ui() {
     local archive_kb
     archive_kb=$(du -k "${archive_file}" 2> /dev/null | awk '{print $1}')
     if [[ "${archive_kb}" =~ ^[0-9]+$ ]]; then
-        check_disk_space "$(dirname "${xui_folder}")" $((archive_kb * 4 + 262144)) || { rm -f "${archive_file}"; echo -e "${red}Insufficient disk space to install and keep the previous version for rollback; existing installation untouched${plain}"; exit 1; }
+        db_kb=$(du -sk "${XUI_DB_FOLDER:-/etc/x-ui}" 2> /dev/null | awk '{print $1}')
+        [[ "${db_kb}" =~ ^[0-9]+$ ]] || db_kb=0
+        check_disk_space "$(dirname "${xui_folder}")" $((archive_kb * 4 + db_kb + 262144)) || { rm -f "${archive_file}"; echo -e "${red}Insufficient disk space to install and keep the previous version for rollback; existing installation untouched${plain}"; exit 1; }
     fi
 
     # Extract and validate in a staging directory FIRST. The previous
@@ -2558,13 +2787,10 @@ install_x-ui() {
     old_install_backup=""
     install_backup_dir=""
     if [[ -e ${xui_folder}/ ]]; then
-        # Snapshot DB/unit/env/menu before stopping anything; a
-        # failed snapshot aborts with the old panel still running.
-        if ! backup_before_overwrite; then
-            rm -rf "${staging_dir}"
-            echo -e "${red}Could not back up the existing installation; aborting with it untouched and still running.${plain}"
-            exit 1
-        fi
+        # Stop FIRST, snapshot second: copying x-ui.db + -wal from a
+        # running panel tears (main file and WAL from different
+        # moments), and the rollback point was corrupt exactly when
+        # needed. A failed snapshot restarts the old panel.
         if [[ $release == "alpine" ]]; then
             rc-service x-ui stop > /dev/null 2>&1 || true
             if rc-service x-ui status > /dev/null 2>&1; then
@@ -2584,6 +2810,17 @@ install_x-ui() {
         # panel respawns a clean mtg per inbound on start.
         pkill -f 'mtg-linux-[^ ]* run ' > /dev/null 2>&1 || true
         pkill -f 'tuic-server.*-c .*bin/tuic/tuic_[0-9]+\.json' > /dev/null 2>&1 || true
+        if ! backup_before_overwrite; then
+            rm -rf "${staging_dir}"
+            echo -e "${red}Could not back up the existing installation; restarting it untouched.${plain}"
+            if [[ $release == "alpine" ]]; then
+                rc-service x-ui start > /dev/null 2>&1 || true
+            else
+                systemctl start x-ui > /dev/null 2>&1 || true
+            fi
+            exit 1
+        fi
+        write_install_journal "backed-up" || exit 1
         old_install_backup="${xui_folder}.old.$$"
         rm -rf "${old_install_backup}"
         if ! mv "${xui_folder}" "${old_install_backup}"; then
@@ -2592,6 +2829,7 @@ install_x-ui() {
             exit 1
         fi
     fi
+    write_install_journal "swapping" || { rollback_install; exit 1; }
     if ! mv "${staging_dir}/x-ui" "${xui_folder}"; then
         echo -e "${red}Could not move the new installation into place${plain}"
         rollback_install
@@ -2682,7 +2920,7 @@ install_x-ui() {
         # Only the release's own ref: falling back to main would pair an
         # init script from a different version with this binary.
         # require_repo_files above already refused tags without x-ui.rc.
-        if ! curl -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${script_ref}/x-ui.rc"; then
+        if ! curl -fLR --retry 3 --connect-timeout 15 --max-time 120 -o "${xui_rc_temp}" "https://raw.githubusercontent.com/${XUI_REPO_OWNER}/${XUI_REPO_NAME}/${script_ref}/x-ui.rc"; then
             rm -f "${xui_rc_temp}"
             echo -e "${red}Failed to download x-ui.rc from ${script_ref}${plain}"
             rollback_install; exit 1
@@ -2797,6 +3035,7 @@ install_x-ui() {
         old_install_backup=""
     fi
     install_done=1
+    clear_install_journal
 
     # IP Limit relies on fail2ban; install + configure it now so the feature
     # works out of the box (no-op when XUI_ENABLE_FAIL2BAN=false). Never fatal.
@@ -2811,6 +3050,7 @@ install_x-ui() {
 │  ${blue}x-ui start${plain}        - Start                            │
 │  ${blue}x-ui stop${plain}         - Stop                             │
 │  ${blue}x-ui restart${plain}      - Restart                          │
+│  ${blue}x-ui restart-xray${plain} - Restart Xray                       │
 │  ${blue}x-ui status${plain}       - Current Status                   │
 │  ${blue}x-ui settings${plain}     - Current Settings                 │
 │  ${blue}x-ui enable${plain}       - Enable Autostart on OS Startup   │
@@ -2818,6 +3058,9 @@ install_x-ui() {
 │  ${blue}x-ui log${plain}          - Check logs                       │
 │  ${blue}x-ui banlog${plain}       - Check Fail2ban ban logs          │
 │  ${blue}x-ui update${plain}       - Update                           │
+│  ${blue}x-ui update-all-geofiles${plain} - Update all geo files       │
+│  ${blue}x-ui migrateDB [file]${plain} - Convert .db <-> .dump (SQLite)  │
+│  ${blue}x-ui pgclient [ver]${plain} - Upgrade pg_dump/pg_restore tools  │
 │  ${blue}x-ui legacy${plain}       - Legacy version                   │
 │  ${blue}x-ui install${plain}      - Install                          │
 │  ${blue}x-ui uninstall${plain}    - Uninstall                        │
@@ -2841,4 +3084,5 @@ if ! install_base; then
     fi
     echo -e "${yellow}Warning: install_base reported failure but required tools are present; continuing.${plain}"
 fi
+recover_install_journal
 install_x-ui $1
