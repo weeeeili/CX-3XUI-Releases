@@ -250,12 +250,21 @@ resolve_latest_tag() {
 #   cosign key: XR_COSIGN_PUBLIC_KEY_FILE=<public key file>
 #   minisign:   XR_MINISIGN_PUBLIC_KEY=<base64 public key>
 # Outcomes are never blurred:
-#   * no manifest/signature assets: UNSIGNED release — loud warning,
-#     proceed on the sidecar checksum only (old releases);
+#   * no manifest/signature assets: UNSIGNED release — degradation
+#     is explicit, never silent (C4): an interactive operator must
+#     type "yes" to proceed, XR_ALLOW_UNSIGNED_RELEASE=1/true/yes is
+#     the recorded pre-acknowledgement (panel UI confirmation /
+#     automation), and non-interactive runs (cloud-init, panel-
+#     launched update) proceed only with a loud warning plus a
+#     record appended to ${XR_UNSIGNED_RELEASE_LOG:-/etc/x-ui/unsigned-releases.log}.
+#     Unsigned releases stay installable (operator-chosen unsigned
+#     asset set); they are never presented as verified.
 #   * signature present but cosign/minisign or its trust anchor is
-#     unavailable: loud NOT VERIFIED warning, proceed on checksum;
-#   * XR_REQUIRE_RELEASE_SIGNATURE=1 turns both of the above into a
-#     refusal;
+#     unavailable: REFUSE — a signed release must never silently
+#     degrade to the same-source checksum on a server that merely
+#     lacks the verifier;
+#   * XR_REQUIRE_RELEASE_SIGNATURE (1/true/yes) additionally refuses
+#     the explicitly UNSIGNED case above;
 #   * manifest/signature inconsistent, hash mismatch, or a signature
 #     that fails verification: always refuse (return 1).
 # verify_release_signature <release-base-url> <tag> <asset> <local-file>
@@ -276,11 +285,40 @@ verify_release_signature() {
     done
     if [[ ! -f "$tmp/checksums.txt" && ! -f "$tmp/checksums.txt.cosign.bundle" && ! -f "$tmp/checksums.txt.minisig" ]]; then
         rm -rf "$tmp"
-        if [[ "${XR_REQUIRE_RELEASE_SIGNATURE:-}" == "1" ]]; then
+        if [[ "${XR_REQUIRE_RELEASE_SIGNATURE:-}" =~ ^([1]|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss])$ ]]; then
             echo -e "${red}Release $tag is UNSIGNED (no checksums.txt/signature asset) and XR_REQUIRE_RELEASE_SIGNATURE=1; refusing.${plain}" >&2
             return 1
         fi
-        echo -e "${yellow}WARNING: release $tag is UNSIGNED (no checksums.txt/signature asset); proceeding on the same-source .sha256 checksum only. This is not signature verification.${plain}" >&2
+        # C4: unsigned degradation must be explicit and recorded,
+        # not a warning line nobody sees. Interactive operators
+        # confirm by typing yes; XR_ALLOW_UNSIGNED_RELEASE is the
+        # explicit pre-acknowledgement; non-interactive automation
+        # (cloud-init, panel-launched update.sh) is not broken, but
+        # every path warns loudly and appends a record.
+        local ack_mode="" ack_answer="" ack_log=""
+        if [[ "${XR_ALLOW_UNSIGNED_RELEASE:-}" =~ ^([1]|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss])$ ]]; then
+            ack_mode="env"
+        elif [[ -t 0 && "${XUI_NONINTERACTIVE:-0}" != "1" ]]; then
+            echo -e "${yellow}WARNING: release $tag is UNSIGNED (no checksums.txt/signature asset). Only the same-source .sha256 checksum can be checked; this is not signature verification.${plain}" >&2
+            printf 'Type yes to proceed with the UNSIGNED release %s: ' "$tag" >&2
+            read -r ack_answer || ack_answer=""
+            if [[ ! "$ack_answer" =~ ^[Yy][Ee][Ss]$ ]]; then
+                echo -e "${red}Unsigned release $tag was not confirmed; refusing. Re-run and type yes, or set XR_ALLOW_UNSIGNED_RELEASE=1 to acknowledge explicitly.${plain}" >&2
+                return 1
+            fi
+            ack_mode="interactive"
+        else
+            ack_mode="noninteractive"
+        fi
+        echo -e "${yellow}WARNING: release $tag is UNSIGNED (no checksums.txt/signature asset); proceeding on the same-source .sha256 checksum only (acknowledged: $ack_mode). This is not signature verification.${plain}" >&2
+        ack_log="${XR_UNSIGNED_RELEASE_LOG:-/etc/x-ui/unsigned-releases.log}"
+        if ! { mkdir -p "$(dirname "$ack_log")" && printf '%s tag=%s asset=%s ack=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$tag" "$asset" "$ack_mode" >> "$ack_log"; } 2> /dev/null; then
+            echo -e "${yellow}WARNING: could not record the unsigned-release acknowledgement in $ack_log.${plain}" >&2
+        fi
+        # Child scripts for the same release (x-ui.sh -> install.sh/
+        # update.sh) must not prompt a second time; they still warn
+        # and record with ack=env.
+        export XR_ALLOW_UNSIGNED_RELEASE=1
         return 0
     fi
     if [[ ! -f "$tmp/checksums.txt" ]] \
@@ -348,12 +386,8 @@ verify_release_signature() {
         fi
     fi
     rm -rf "$tmp"
-    if [[ "${XR_REQUIRE_RELEASE_SIGNATURE:-}" == "1" ]]; then
-        echo -e "${red}Release $tag is signed but the signature cannot be verified here ($not_verified_reason) and XR_REQUIRE_RELEASE_SIGNATURE=1; refusing.${plain}" >&2
-        return 1
-    fi
-    echo -e "${yellow}WARNING: release $tag carries a signature asset but it was NOT verified here ($not_verified_reason); proceeding on the .sha256 checksum + signed-manifest hash only. Install the verifier / set the trust anchor, or XR_REQUIRE_RELEASE_SIGNATURE=1 to refuse unverifiable signatures.${plain}" >&2
-    return 0
+    echo -e "${red}Release $tag carries a signature asset but it cannot be verified here ($not_verified_reason); refusing rather than degrading to the same-source .sha256 checksum. Install cosign/minisign or set the trust anchor (XR_COSIGN_PUBLIC_KEY_FILE / XR_MINISIGN_PUBLIC_KEY), then retry.${plain}" >&2
+    return 1
 }
 
 # download_verified_release_script <tag> <asset-name> <dest>
